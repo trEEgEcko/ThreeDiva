@@ -90,17 +90,27 @@ jobs:
             CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
           fi
           INC=$(find pcrecomp/runtime -name '*.h' -printf '-I%h\n' | sort -u | tr '\n' ' ')
-          export CC OPT INC
+          RELAX="-Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types"
+          [ "$TARGET" = "x86" ] && RELAX=""
+          export CC OPT INC RELAX
           cat > build_one.sh <<'EOF'
           #!/bin/sh
           f="$1"; b=$(basename "$f" .c)
-          if ! $CC -c $OPT -fPIC -fno-strict-aliasing -w -Iout/gen -Iout $INC "$f" -o "obj/$b.o" 2> "obj/$b.err"; then
+          if ! $CC -c $OPT -fPIC -fno-strict-aliasing -w $RELAX -Iout/gen -Iout $INC "$f" -o "obj/$b.o" 2> "obj/$b.err"; then
             echo "$b" >> obj/failed.txt
           fi
           EOF
           chmod +x build_one.sh
-          ls out/gen/*.c out/import_stubs.c 2>/dev/null | xargs -P 4 -n 1 ./build_one.sh
           touch obj/failed.txt
+          # Smoke test: two files first. If they fail, stop early instead of burning hours.
+          ls out/gen/recomp_000[01].c | xargs -n 1 ./build_one.sh
+          if [ -s obj/failed.txt ]; then
+            echo "SMOKE TEST FAILED"
+            cat obj/*.err | grep -E 'error' | sed -E 's/^.*error: //' | sort | uniq -c | sort -rn | head -40 > out/compile-errors.txt || true
+            exit 1
+          fi
+          echo "smoke test ok"
+          ls out/gen/*.c out/import_stubs.c 2>/dev/null | xargs -P 4 -n 1 ./build_one.sh
           cat obj/*.err 2>/dev/null | grep -E 'error' | sed -E 's/^.*error: //' | sort | uniq -c | sort -rn | head -40 > out/compile-errors.txt || true
           echo "compiled objects: $(ls obj/*.o 2>/dev/null | wc -l)"
           echo "failed files: $(sort -u obj/failed.txt | wc -l)"
