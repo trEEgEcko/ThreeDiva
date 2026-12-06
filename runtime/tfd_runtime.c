@@ -133,6 +133,11 @@ static void imp_trampoline(void) {
     g_eax = r;
     g_esp += 4 + (imp_cdecl[idx] || imp_argc[idx] < 0 ? 0 : 4u * (unsigned)imp_argc[idx]);
 }
+#define STEAM_NIFACE   4
+#define STEAM_NMETH    96
+#define STEAM_VA_BASE  0x7F800000u
+static unsigned g_steam_idx;
+static void steam_trampoline(void);
 /* The exe on disk can be a memory dump: its IAT (and pointers cached in .data) hold REAL
  * DLL addresses from the machine it was dumped on. Before we patch the IAT we remember the
  * original value of each slot; any call to such an address is routed to that import. */
@@ -170,6 +175,10 @@ static void diag_foreign(uint32_t va) {
     if (!found) L("[foreign] 0x%08X not stored in data sections (computed at runtime?)", va);
 }
 recomp_func_t recomp_lookup_import(uint32_t va) {
+    if (va >= STEAM_VA_BASE && va < STEAM_VA_BASE + STEAM_NIFACE * STEAM_NMETH * 8u) {
+        g_steam_idx = (va - STEAM_VA_BASE) / 8u;
+        return steam_trampoline;
+    }
     if (va >= 0x70000000u && va < 0x80000000u && va < IMPORT_VA_BASE && alias_find(va) < 0) diag_foreign(va);
     if (va >= IMPORT_VA_BASE && va < IMPORT_VA_BASE + tfd_imp_count * 8u) {
         g_cur_idx = (va - IMPORT_VA_BASE) / 8u;
@@ -178,6 +187,33 @@ recomp_func_t recomp_lookup_import(uint32_t va) {
     int a = alias_find(va);
     if (a >= 0) { g_cur_idx = (unsigned)a; return imp_trampoline; }
     return NULL;
+}
+
+/* ---------- fake Steam interfaces ----------
+ * SteamUser()/SteamUtils()/SteamApps()/SteamUserStats() return a guest object whose vtable
+ * slots are fake VAs; calling one lands in steam_trampoline (thiscall: we pop the return
+ * address + steam_argc args). Unknown methods are logged with the guest caller. */
+static const char *const steam_name[STEAM_NIFACE] = { "ISteamApps", "ISteamUserStats", "ISteamUtils", "ISteamUser" };
+static uint32_t g_steam_obj[STEAM_NIFACE];
+static uint8_t  steam_argc[STEAM_NIFACE][STEAM_NMETH];   /* filled as methods are identified */
+static uint8_t  steam_seen[STEAM_NIFACE][STEAM_NMETH];
+static void steam_trampoline(void) {
+    unsigned i = g_steam_idx / STEAM_NMETH, m = g_steam_idx % STEAM_NMETH;
+    if (!steam_seen[i][m]) {
+        steam_seen[i][m] = 1;
+        L("[steam] %s::vfn[%u] called from 0x%08X (argc assumed %u)", steam_name[i], m, g_cur_func, steam_argc[i][m]);
+    }
+    g_eax = 0;
+    g_esp += 4 + 4u * steam_argc[i][m];
+}
+static void steam_init_objects(void) {
+    for (unsigned i = 0; i < STEAM_NIFACE; i++) {
+        uint32_t obj = galloc(8), vt = galloc(4 * STEAM_NMETH);
+        MEM32(obj) = vt;
+        for (unsigned m = 0; m < STEAM_NMETH; m++)
+            MEM32(vt + 4 * m) = STEAM_VA_BASE + (i * STEAM_NMETH + m) * 8u;
+        g_steam_obj[i] = obj;
+    }
 }
 
 /* ---------- small helpers ---------- */
@@ -415,6 +451,12 @@ I(GetSystemMetrics) {
 I(DirectInput8Create) { return 0x80004005u; }
 I(XInputNotConnected) { return 1167; }                 /* ERROR_DEVICE_NOT_CONNECTED */
 I(D3DXFail) { return 0x8876086Cu; }                    /* D3DERR_INVALIDCALL */
+I(SteamAPI_Init)   { return 1; }
+I(Nop0)            { return 0; }
+I(SteamApps)       { return g_steam_obj[0]; }
+I(SteamUserStats)  { return g_steam_obj[1]; }
+I(SteamUtils)      { return g_steam_obj[2]; }
+I(SteamUser)       { return g_steam_obj[3]; }
 I(CoInitialize) { return 0; }
 I(CoTaskMemAlloc) { return galloc(A(0)); }
 I(CoTaskMemFree)  { return 0; }
@@ -488,9 +530,9 @@ static const hent HT[] = {
     Z(CreateStreamOnHGlobal,3),
     { "OLEAUT32#2", 1, 0, NULL }, { "OLEAUT32#6", 1, 0, NULL }, { "OLEAUT32#418", -1, 0, NULL },
     /* steam_api (cdecl) */
-    ZC(SteamApps,0), ZC(SteamUserStats,0), ZC(SteamAPI_UnregisterCallback,1),
-    ZC(SteamAPI_RegisterCallback,2), ZC(SteamUtils,0), ZC(SteamAPI_RunCallbacks,0),
-    ZC(SteamUser,0), ZC(SteamAPI_Init,0), ZC(SteamAPI_Shutdown,0),
+    SC(SteamApps,0), SC(SteamUserStats,0), SC(SteamUtils,0), SC(SteamUser,0), SC(SteamAPI_Init,0),
+    { "SteamAPI_UnregisterCallback", 1, 1, i_Nop0 }, { "SteamAPI_RegisterCallback", 2, 1, i_Nop0 },
+    { "SteamAPI_RunCallbacks", 0, 1, i_Nop0 }, { "SteamAPI_Shutdown", 0, 1, i_Nop0 },
 };
 
 static void bind_imports(void) {
@@ -556,6 +598,33 @@ static void patch_group(unsigned g, uint32_t start) {
     for (unsigned k = 0; k < g_grp[g].count; k++) MEM32(start + 4 * k) = IMPORT_VA_BASE + (g_grp[g].first + k) * 8u;
     L("[iat] %s: %u slots patched at 0x%08X", g_grp[g].dll, g_grp[g].count, start);
 }
+/* The linker lays the per-DLL IAT runs out back to back, one zero word between them, in import-lib
+ * order. Observed for this exe (lengths 1,2,125,3,1,41,3,2,1,3,10,9). Verified before use. */
+static const char *const kIatOrder[] = {
+    "d3d9.dll", "GDI32.dll", "KERNEL32.dll", "OLEAUT32.dll", "SHELL32.dll", "USER32.dll",
+    "WINMM.dll", "XINPUT1_3.dll", "DINPUT8.dll", "d3dx9_43.dll", "ole32.dll", "steam_api.dll"
+};
+static int patch_by_order(uint32_t k32) {
+    enum { N = sizeof kIatOrder / sizeof kIatOrder[0] };
+    int gi[N]; unsigned off[N + 1]; int kidx = -1;
+    if (g_ngrp != N) return 0;
+    for (int i = 0; i < N; i++) {
+        gi[i] = -1;
+        for (unsigned g = 0; g < g_ngrp; g++) if (!strcasecmp(g_grp[g].dll, kIatOrder[i])) gi[i] = (int)g;
+        if (gi[i] < 0) return 0;
+        if (!strcasecmp(kIatOrder[i], "KERNEL32.dll")) kidx = i;
+    }
+    off[0] = 0;
+    for (int i = 0; i < N; i++) off[i + 1] = off[i] + 4u * (g_grp[gi[i]].count + 1);
+    uint32_t base = k32 - off[kidx];
+    for (int i = 0; i < N; i++) {                               /* verify before touching anything */
+        uint32_t st = base + off[i];
+        for (unsigned k = 0; k < g_grp[gi[i]].count; k++) if (MEM32(st + 4 * k) == 0) return 0;
+        if (MEM32(st + 4 * g_grp[gi[i]].count) != 0) return 0;
+    }
+    for (int i = 0; i < N; i++) patch_group((unsigned)gi[i], base + off[i]);
+    return 1;
+}
 static void locate_real_iat(void) {
     build_groups();
     uint32_t k32 = 0;
@@ -566,6 +635,8 @@ static void locate_real_iat(void) {
         return;
     }
     uint32_t lo = k32 > 0x100 ? k32 - 0x100 : 0, hi = k32 + 0x800;
+    if (patch_by_order(k32)) { L("[iat] all %u DLL runs patched by link order", g_ngrp); return; }
+    L("[iat] link-order layout did not verify; falling back to unique-size matching");
     /* print every run of nonzero words near it, for manual matching of the small ones */
     for (uint32_t a = lo & ~3u; a + 4 <= hi;) {
         if (MEM32(a) == 0) { a += 4; continue; }
@@ -682,6 +753,7 @@ int main(int argc, char **argv) {
     g_envw = galloc(16);                         /* "\0\0" (empty block, zeroed) */
 
     bind_imports();
+    steam_init_objects();
     locate_real_iat();
 
     g_esp = STACK_HI - 0x100;
