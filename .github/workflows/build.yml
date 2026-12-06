@@ -96,11 +96,15 @@ jobs:
           cat > build_one.sh <<'EOF'
           #!/bin/sh
           f="$1"; b=$(basename "$f" .c)
-          if ! $CC -c $OPT -fPIC -fno-strict-aliasing -w $RELAX -Iout/gen -Iout $INC "$f" -o "obj/$b.o" 2> "obj/$b.err"; then
+          if ! $CC -c $OPT -fPIC -fno-strict-aliasing -w $RELAX -include out/protos.h -Iout/gen -Iout $INC "$f" -o "obj/$b.o" 2> "obj/$b.err"; then
             echo "$b" >> obj/failed.txt
           fi
           EOF
           chmod +x build_one.sh
+          # Every lifted function is `void name(void)`. Declare them all up front so clang
+          # does not assume `int name()` for forward calls (the "conflicting types" error).
+          grep -h -E '^void [A-Za-z0-9_]+\(void\) \{' out/gen/*.c | sed -E 's/ \{.*$/;/' | sort -u > out/protos.h
+          echo "prototypes: $(wc -l < out/protos.h)"
           touch obj/failed.txt
           # Smoke test: two files first. If they fail, stop early instead of burning hours.
           ls out/gen/recomp_000[01].c | xargs -n 1 ./build_one.sh
