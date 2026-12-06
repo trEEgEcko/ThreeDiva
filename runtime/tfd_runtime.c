@@ -131,10 +131,33 @@ static void imp_trampoline(void) {
     g_eax = r;
     g_esp += 4 + (imp_cdecl[idx] || imp_argc[idx] < 0 ? 0 : 4u * (unsigned)imp_argc[idx]);
 }
+/* The exe on disk can be a memory dump: its IAT (and pointers cached in .data) hold REAL
+ * DLL addresses from the machine it was dumped on. Before we patch the IAT we remember the
+ * original value of each slot; any call to such an address is routed to that import. */
+typedef struct { uint32_t val; unsigned idx; } alias_t;
+static alias_t  g_alias[MAXI];
+static unsigned g_alias_n;
+static int cmp_alias(const void *a, const void *b) {
+    uint32_t x = ((const alias_t *)a)->val, y = ((const alias_t *)b)->val;
+    return x < y ? -1 : x > y;
+}
+static int alias_find(uint32_t va) {
+    int lo = 0, hi = (int)g_alias_n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (g_alias[mid].val == va) return (int)g_alias[mid].idx;
+        if (g_alias[mid].val < va) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
 recomp_func_t recomp_lookup_import(uint32_t va) {
-    if (va < IMPORT_VA_BASE || va >= IMPORT_VA_BASE + tfd_imp_count * 8u) return NULL;
-    g_cur_idx = (va - IMPORT_VA_BASE) / 8u;
-    return imp_trampoline;
+    if (va >= IMPORT_VA_BASE && va < IMPORT_VA_BASE + tfd_imp_count * 8u) {
+        g_cur_idx = (va - IMPORT_VA_BASE) / 8u;
+        return imp_trampoline;
+    }
+    int a = alias_find(va);
+    if (a >= 0) { g_cur_idx = (unsigned)a; return imp_trampoline; }
+    return NULL;
 }
 
 /* ---------- small helpers ---------- */
@@ -466,11 +489,38 @@ static void bind_imports(void) {
                 break;
             }
         if (imp_argc[i] < 0) L("[init] no argc for %s!%s (stack will be unbalanced if called)", d->dll, d->name);
+        uint32_t orig = MEM32(d->iat_va);
+        if (orig >= 0x10000000u && g_alias_n < MAXI) { g_alias[g_alias_n].val = orig; g_alias[g_alias_n].idx = i; g_alias_n++; }
         MEM32(d->iat_va) = IMPORT_VA_BASE + i * 8u;
+    }
+    qsort(g_alias, g_alias_n, sizeof g_alias[0], cmp_alias);
+    L("[init] IAT aliases (original slot values that look like real addresses): %u of %u", g_alias_n, tfd_imp_count);
+    for (unsigned k = 1; k < g_alias_n; k++)
+        if (g_alias[k].val == g_alias[k - 1].val) L("[init] alias collision 0x%08X", g_alias[k].val);
+}
+
+/* Diagnostic: where else does the image hold pointers into the system-DLL range? */
+static void scan_foreign_ptrs(uint32_t lo, uint32_t hi) {
+    struct { uint32_t val, first, n; } seen[256]; unsigned ns = 0, total = 0;
+    for (uint32_t va = lo & ~3u; va + 4 <= hi; va += 4) {
+        uint32_t v = MEM32(va);
+        if (v < 0x70000000u || v >= IMPORT_VA_BASE) continue;   /* skip our own fake import VAs */
+        total++;
+        unsigned k = 0;
+        while (k < ns && seen[k].val != v) k++;
+        if (k == ns) { if (ns == 256) continue; seen[ns].val = v; seen[ns].first = va; seen[ns].n = 0; ns++; }
+        seen[k].n++;
+    }
+    L("[scan] %u words in 0x70000000-0x7FFFFFFF, %u distinct%s", total, ns, ns == 256 ? " (capped)" : "");
+    for (unsigned k = 0; k < ns; k++) {
+        int a = alias_find(seen[k].val);
+        L("[scan] 0x%08X x%u first@0x%08X %s%s", seen[k].val, seen[k].n, seen[k].first,
+          a >= 0 ? tfd_imp_table[a].name : "?", "");
     }
 }
 
 /* ---------- PE loader (arena, fixed VA) ---------- */
+static uint32_t g_image_end;
 static int load_pe(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { L("[loader] cannot open %s", path); return 0; }
@@ -503,6 +553,7 @@ static int load_pe(const char *path) {
     }
     free(b);
     if (ibase + span >= STACK_LO) { L("[loader] image overlaps stack region"); return 0; }
+    g_image_end = ibase + span;
     L("[loader] mapped %u bytes at 0x%08X", span, ibase);
     return 1;
 }
@@ -565,6 +616,7 @@ int main(int argc, char **argv) {
     g_envw = galloc(16);                         /* "\0\0" (empty block, zeroed) */
 
     bind_imports();
+    scan_foreign_ptrs(tfd_image_base, g_image_end);
 
     g_esp = STACK_HI - 0x100;
     recomp_func_t entry = recomp_lookup(tfd_entry_va);
