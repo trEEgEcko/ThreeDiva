@@ -99,6 +99,7 @@ recomp_func_t recomp_lookup(uint32_t va) {
 }
 recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
 
+static uint32_t g_image_end, g_data_lo;
 /* ---------- import machinery ---------- */
 #define A(n) MEM32(g_esp + 4 + 4 * (n))      /* stdcall/cdecl arg n */
 typedef uint32_t (*impl_t)(void);
@@ -150,7 +151,25 @@ static int alias_find(uint32_t va) {
     }
     return -1;
 }
+static void diag_foreign(uint32_t va) {
+    static uint32_t done[64]; static unsigned nd;
+    for (unsigned k = 0; k < nd; k++) if (done[k] == va) return;
+    if (nd == 64) return;
+    done[nd++] = va;
+    unsigned found = 0;
+    for (uint32_t a = g_data_lo & ~3u; a + 4 <= g_image_end && found < 3; a += 4) {
+        if (MEM32(a) != va) continue;
+        found++;
+        L("[foreign] 0x%08X stored at 0x%08X; neighbours:", va, a);
+        for (int k = -4; k <= 4; k++) {
+            uint32_t v = MEM32(a + (uint32_t)(k * 4));
+            L("    [%+d] 0x%08X", k, v);
+        }
+    }
+    if (!found) L("[foreign] 0x%08X not stored in data sections (computed at runtime?)", va);
+}
 recomp_func_t recomp_lookup_import(uint32_t va) {
+    if (va >= 0x70000000u && va < 0x80000000u && va < IMPORT_VA_BASE && alias_find(va) < 0) diag_foreign(va);
     if (va >= IMPORT_VA_BASE && va < IMPORT_VA_BASE + tfd_imp_count * 8u) {
         g_cur_idx = (va - IMPORT_VA_BASE) / 8u;
         return imp_trampoline;
@@ -490,7 +509,7 @@ static void bind_imports(void) {
             }
         if (imp_argc[i] < 0) L("[init] no argc for %s!%s (stack will be unbalanced if called)", d->dll, d->name);
         uint32_t orig = MEM32(d->iat_va);
-        if (orig >= 0x10000000u && g_alias_n < MAXI) { g_alias[g_alias_n].val = orig; g_alias[g_alias_n].idx = i; g_alias_n++; }
+        if (orig >= 0x70000000u && orig < 0x80000000u && g_alias_n < MAXI) { g_alias[g_alias_n].val = orig; g_alias[g_alias_n].idx = i; g_alias_n++; }
         MEM32(d->iat_va) = IMPORT_VA_BASE + i * 8u;
     }
     qsort(g_alias, g_alias_n, sizeof g_alias[0], cmp_alias);
@@ -520,7 +539,6 @@ static void scan_foreign_ptrs(uint32_t lo, uint32_t hi) {
 }
 
 /* ---------- PE loader (arena, fixed VA) ---------- */
-static uint32_t g_image_end;
 static int load_pe(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { L("[loader] cannot open %s", path); return 0; }
@@ -543,7 +561,9 @@ static int load_pe(const char *path) {
         uint32_t vsize, vaddr, rsize, roff;
         memcpy(&vsize, sh + i * 40 + 8, 4);  memcpy(&vaddr, sh + i * 40 + 12, 4);
         memcpy(&rsize, sh + i * 40 + 16, 4); memcpy(&roff, sh + i * 40 + 20, 4);
-        uint32_t vs = vsize ? vsize : rsize;
+        uint32_t vs = vsize ? vsize : rsize, chr;
+        memcpy(&chr, sh + i * 40 + 36, 4);
+        if (!(chr & 0x20000000u) && (!g_data_lo || ibase + vaddr < g_data_lo)) g_data_lo = ibase + vaddr;  /* first non-exec section */
         if (vaddr + vs > span) span = vaddr + vs;
         if (!roff || roff >= (uint32_t)sz) continue;
         uint32_t n = rsize;
@@ -616,7 +636,7 @@ int main(int argc, char **argv) {
     g_envw = galloc(16);                         /* "\0\0" (empty block, zeroed) */
 
     bind_imports();
-    scan_foreign_ptrs(tfd_image_base, g_image_end);
+    scan_foreign_ptrs(g_data_lo, g_image_end);
 
     g_esp = STACK_HI - 0x100;
     recomp_func_t entry = recomp_lookup(tfd_entry_va);
