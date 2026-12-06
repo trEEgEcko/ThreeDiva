@@ -1,1 +1,125 @@
+name: Build cache
 
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "android (NDK arm64) or x86 (gcc)"
+        default: "android"
+      opt:
+        description: "Optimization flag"
+        default: "-O1"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      PCRECOMP_COMMIT: 8c92919a99aaf9e129af5787776bca84863468cc
+      TARGET: ${{ inputs.target }}
+      OPT: ${{ inputs.opt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Prepare tools
+        run: |
+          git clone -q https://github.com/sp00nznet/pcrecomp.git pcrecomp
+          git -C pcrecomp checkout -q "$PCRECOMP_COMMIT"
+          python -m pip install -q capstone==5.0.7
+          test -f patches/lift32_sse.py || { echo "Missing patches/lift32_sse.py"; exit 1; }
+          cp patches/lift32_sse.py pcrecomp/tools/lift/lift32_sse.py
+          python patches/patch_lift32.py pcrecomp/tools/lift/lift32.py
+          python -m py_compile pcrecomp/tools/lift/lift32.py pcrecomp/tools/lift/lift32_sse.py
+          mkdir -p input out obj
+
+      # Secrets: TFD_EXE_URL, TFD_EXE_SIZE, TFD_EXE_SHA256, ENC_PASS
+      - name: Fetch input
+        env:
+          TFD_EXE_URL: ${{ secrets.TFD_EXE_URL }}
+          TFD_EXE_SIZE: ${{ secrets.TFD_EXE_SIZE }}
+          TFD_EXE_SHA256: ${{ secrets.TFD_EXE_SHA256 }}
+          ENC_PASS: ${{ secrets.ENC_PASS }}
+        run: |
+          set +x
+          for v in TFD_EXE_URL TFD_EXE_SIZE TFD_EXE_SHA256 ENC_PASS; do
+            [ -n "${!v}" ] || { echo "Missing secret $v"; exit 1; }
+          done
+          curl -fsSL "$TFD_EXE_URL" -o input/in.bin
+          [ "$(stat -c%s input/in.bin)" = "$TFD_EXE_SIZE" ] || { echo "Input size mismatch"; exit 1; }
+          echo "$TFD_EXE_SHA256  input/in.bin" | sha256sum -c - > /dev/null || { echo "Input hash mismatch"; exit 1; }
+          echo "input ok"
+
+      # Output goes to files only: public logs stay empty of game details.
+      - name: Generate
+        working-directory: pcrecomp
+        run: |
+          python -u -m tools "$GITHUB_WORKSPACE/input/in.bin" --all \
+            --output "$GITHUB_WORKSPACE/out/gen" \
+            --functions-json "$GITHUB_WORKSPACE/out/functions.json" \
+            --pe-json "$GITHUB_WORKSPACE/out/pe.json" \
+            --stubs "$GITHUB_WORKSPACE/out/import_stubs.c" \
+            --split 250 > "$GITHUB_WORKSPACE/out/lift.log" 2>&1 \
+            || { echo "generate failed"; exit 1; }
+          echo "generate done"
+
+      - name: Summary (file only)
+        run: |
+          cd out
+          grep -h 'UNIMPLEMENTED:' gen/*.c | sed -E 's/.*UNIMPLEMENTED: ([a-z0-9]+).*0x([0-9A-F]+):.*/\1 0x\2/' | sort > unimplemented.txt || true
+          {
+            echo "generated C files: $(ls gen/recomp_*.c 2>/dev/null | wc -l)"
+            echo "unimplemented total: $(wc -l < unimplemented.txt)"
+            awk '{c[$1]++} END{for(k in c) print c[k], k}' unimplemented.txt | sort -rn
+          } > summary.txt
+          echo "unimplemented total: $(wc -l < unimplemented.txt)"
+
+      - name: Compile
+        run: |
+          set +x
+          if [ "$TARGET" = "x86" ]; then
+            CC=gcc
+          else
+            NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+            CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          fi
+          INC=$(find pcrecomp/runtime -name '*.h' -printf '-I%h\n' | sort -u | tr '\n' ' ')
+          export CC OPT INC
+          cat > build_one.sh <<'EOF'
+          #!/bin/sh
+          f="$1"; b=$(basename "$f" .c)
+          if ! $CC -c $OPT -fPIC -fno-strict-aliasing -w -Iout/gen -Iout $INC "$f" -o "obj/$b.o" 2> "obj/$b.err"; then
+            echo "$b" >> obj/failed.txt
+          fi
+          EOF
+          chmod +x build_one.sh
+          ls out/gen/*.c out/import_stubs.c 2>/dev/null | xargs -P 4 -n 1 ./build_one.sh
+          touch obj/failed.txt
+          cat obj/*.err 2>/dev/null | grep -E 'error' | sed -E 's/^.*error: //' | sort | uniq -c | sort -rn | head -40 > out/compile-errors.txt || true
+          echo "compiled objects: $(ls obj/*.o 2>/dev/null | wc -l)"
+          echo "failed files: $(sort -u obj/failed.txt | wc -l)"
+
+      - name: Encrypt
+        if: always()
+        env:
+          ENC_PASS: ${{ secrets.ENC_PASS }}
+        run: |
+          set +x
+          rm -f obj/*.err
+          tar -czf bundle.tar.gz obj out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json 2>/dev/null || true
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in bundle.tar.gz -out bundle.enc -pass env:ENC_PASS
+          rm -f bundle.tar.gz
+          ls -lh bundle.enc | awk '{print "bundle size:", $5}'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cache-data
+          path: bundle.enc
+          retention-days: 2
