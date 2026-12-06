@@ -1,0 +1,37 @@
+name: Runtime source (public pcrecomp code only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  grab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PCRECOMP_COMMIT: 8c92919a99aaf9e129af5787776bca84863468cc
+    steps:
+      - name: Fetch pcrecomp runtime (public MIT code, no game data)
+        run: |
+          git clone -q https://github.com/sp00nznet/pcrecomp.git pcrecomp
+          git -C pcrecomp checkout -q "$PCRECOMP_COMMIT"
+          mkdir -p grab
+          cp -r pcrecomp/runtime/recomp32 grab/recomp32
+          cp -r pcrecomp/runtime/native32 grab/native32
+          cp -r pcrecomp/runtime/hybrid grab/hybrid
+          cp -r pcrecomp/runtime/compat grab/compat
+          cp -r pcrecomp/runtime/win32hle grab/win32hle 2>/dev/null || true
+          mkdir -p grab/docs
+          cp pcrecomp/docs/*.md grab/docs/ 2>/dev/null || true
+          cp pcrecomp/CHANGELOG.md grab/ 2>/dev/null || true
+          find grab -type f | sort > grab/FILELIST.txt
+          echo "files: $(wc -l < grab/FILELIST.txt)"
+          du -sh grab
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-src
+          path: grab
+          retention-days: 2
