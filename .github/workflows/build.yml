@@ -152,6 +152,20 @@ jobs:
             [ -f out/libtfd.so ] && ls -l out/libtfd.so | awk '{print "so size:", $5}'
           } > out/link-summary.txt
           cat out/link-summary.txt
+          if [ -f out/libtfd.so ] && [ "$TARGET" != "x86" ]; then
+            "$BIN/llvm-strip" --strip-unneeded out/libtfd.so && ls -l out/libtfd.so | awk '{print "so size (stripped):", $5}'
+          fi
+
+      - name: Runtime recon (public code only)
+        if: always()
+        run: |
+          set +x
+          echo "---- g_* / recomp_* declarations"
+          grep -h -E '^(extern|typedef|#define) ' out/gen/*.h 2>/dev/null | grep -E 'g_|recomp_|CPU|reg' | head -80
+          echo "---- pcrecomp/runtime"
+          ls -R pcrecomp/runtime 2>/dev/null | head -80
+          echo "---- pcrecomp top"
+          ls pcrecomp | head -40
 
       - name: Encrypt
         if: always()
