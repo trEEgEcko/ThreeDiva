@@ -34,7 +34,9 @@ jobs:
           git -C pcrecomp checkout -q "$PCRECOMP_COMMIT"
           python -m pip install -q capstone==5.0.7
           test -f patches/lift32_sse.py || { echo "Missing patches/lift32_sse.py"; exit 1; }
-          test -f patches/dedupe_stubs.py || { echo "Missing patches/dedupe_stubs.py"; exit 1; }
+          for f in patches/dedupe_stubs.py patches/gen_imports.py patches/gen_bogus_subs.py runtime/tfd_runtime.c; do
+            test -f "$f" || { echo "Missing $f"; exit 1; }
+          done
           cp patches/lift32_sse.py pcrecomp/tools/lift/lift32_sse.py
           python patches/patch_lift32.py pcrecomp/tools/lift/lift32.py
           python -m py_compile pcrecomp/tools/lift/lift32.py pcrecomp/tools/lift/lift32_sse.py
@@ -92,7 +94,6 @@ jobs:
           fi
           INC=$(find pcrecomp/runtime -name '*.h' -printf '-I%h\n' | sort -u | tr '\n' ' ')
           RELAX="-Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types"
-          [ "$TARGET" = "x86" ] && RELAX=""
           export CC OPT INC RELAX
           cat > build_one.sh <<'EOF'
           #!/bin/sh
@@ -123,49 +124,75 @@ jobs:
           echo "compiled objects: $(ls obj/*.o 2>/dev/null | wc -l)"
           echo "failed files: $(sort -u obj/failed.txt | wc -l)"
 
-      - name: Link (diagnostic)
+      - name: Link
         if: always()
         run: |
           set +x
           [ -n "$(ls obj/*.o 2>/dev/null)" ] || { echo "no objects"; exit 0; }
           if [ "$TARGET" = "x86" ]; then
-            CC=gcc; NM=nm
+            CC=gcc; NM=nm; BIN=""
           else
             NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
             BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
             CC="$BIN/aarch64-linux-android28-clang"; NM="$BIN/llvm-nm"
           fi
-          # Duplicate and missing symbols, computed from the objects (written to files only).
-          $NM --defined-only -g obj/*.o 2>/dev/null | awk 'NF==3 && $2 ~ /^[TDBRSW]$/ {print $3}' | sort > out/def_all.txt
+          LIFT_OBJS=$(ls obj/*.o | grep -v '/import_stubs.o')   # bridges there are unused (imports go via the runtime)
+
+          # 1) symbols still missing from the lifted code alone
+          $NM --defined-only -g $LIFT_OBJS 2>/dev/null | awk 'NF==3 && $2 ~ /^[TDBRSW]$/ {print $3}' | sort > out/def_all.txt
           sort -u out/def_all.txt > out/def_uniq.txt
           uniq -d out/def_all.txt > out/duplicates.txt
-          $NM -u -g obj/*.o 2>/dev/null | awk 'NF==2 && $1=="U" {print $2}' | sort -u > out/undef_all.txt
+          $NM -u -g $LIFT_OBJS 2>/dev/null | awk 'NF==2 && $1=="U" {print $2}' | sort -u > out/undef_all.txt
           comm -23 out/undef_all.txt out/def_uniq.txt > out/undefined.txt
-          # Link as a shared lib, ignoring unresolved symbols so we get a .so to test with.
-          $CC -shared -o out/libtfd.so obj/*.o -lm -ldl -llog -Wl,--unresolved-symbols=ignore-all -Wl,-z,notext 2> out/link.err \
-            && L=ok || L=FAILED
+
+          # 2) runtime: imports table from pe.json, stubs for bogus sub_*, the runtime itself
+          mkdir -p obj_rt
+          python patches/gen_imports.py out/pe.json out/tfd_imports_gen.c
+          python patches/gen_bogus_subs.py out/undefined.txt out/bogus_subs.c
+          for f in runtime/tfd_runtime.c out/tfd_imports_gen.c out/bogus_subs.c; do
+            $CC -c $OPT -fPIC -fno-strict-aliasing -w -Ipcrecomp/runtime/recomp32 "$f" -o "obj_rt/$(basename "$f" .c).o" 2>> out/rt-compile.err \
+              || echo "runtime compile FAILED: $f"
+          done
+          head -30 out/rt-compile.err 2>/dev/null || true
+
+          # 3) what is still missing with the runtime in
+          RT_OBJS=$(ls obj_rt/*.o 2>/dev/null)
+          $NM --defined-only -g $RT_OBJS 2>/dev/null | awk 'NF==3 && $2 ~ /^[TDBRSW]$/ {print $3}' | sort -u > out/def_rt.txt
+          sort -u out/def_uniq.txt out/def_rt.txt > out/def_final.txt
+          $NM -u -g $LIFT_OBJS $RT_OBJS 2>/dev/null | awk 'NF==2 && $1=="U" {print $2}' | sort -u > out/undef_final_all.txt
+          comm -23 out/undef_final_all.txt out/def_final.txt > out/undefined_final.txt
+
+          # 4) link: x86 -> runnable executable (real link errors), android -> shared lib
+          if [ "$TARGET" = "x86" ]; then
+            $CC -o out/tfd_run $LIFT_OBJS $RT_OBJS -lm -ldl -lpthread 2> out/link.err && L=ok || L=FAILED
+            OUT=out/tfd_run
+          else
+            $CC -shared -o out/libtfd.so $LIFT_OBJS $RT_OBJS -lm -ldl -llog -Wl,--unresolved-symbols=ignore-all -Wl,-z,notext 2> out/link.err && L=ok || L=FAILED
+            OUT=out/libtfd.so
+            if [ -f "$OUT" ]; then "$BIN/llvm-strip" --strip-unneeded "$OUT"; fi
+          fi
           {
-            echo "link: $L"
-            echo "defined symbols: $(wc -l < out/def_uniq.txt)"
+            echo "link: $L ($TARGET)"
             echo "duplicate symbols: $(wc -l < out/duplicates.txt)"
-            echo "undefined symbols: $(wc -l < out/undefined.txt)"
-            [ -f out/libtfd.so ] && ls -l out/libtfd.so | awk '{print "so size:", $5}'
+            echo "undefined (lift only): $(wc -l < out/undefined.txt)"
+            echo "undefined (with runtime): $(wc -l < out/undefined_final.txt)"
+            echo "bogus stubs: $(grep -c '^void sub_' out/bogus_subs.c || true)"
+            if [ -f "$OUT" ]; then ls -l "$OUT" | awk '{print "output size:", $5}'; fi
           } > out/link-summary.txt
           cat out/link-summary.txt
-          if [ -f out/libtfd.so ] && [ "$TARGET" != "x86" ]; then
-            "$BIN/llvm-strip" --strip-unneeded out/libtfd.so && ls -l out/libtfd.so | awk '{print "so size (stripped):", $5}'
-          fi
 
-      - name: Runtime recon (public code only)
-        if: always()
+      # x86 only: run the lifted game headless. Output goes to a file, not the public log.
+      - name: Smoke run (x86 only)
+        if: always() && inputs.target == 'x86'
         run: |
           set +x
-          echo "---- g_* / recomp_* declarations"
-          grep -h -E '^(extern|typedef|#define) ' out/gen/*.h 2>/dev/null | grep -E 'g_|recomp_|CPU|reg' | head -80
-          echo "---- pcrecomp/runtime"
-          ls -R pcrecomp/runtime 2>/dev/null | head -80
-          echo "---- pcrecomp top"
-          ls pcrecomp | head -40
+          [ -x out/tfd_run ] || { echo "no tfd_run"; exit 0; }
+          RC=0
+          timeout 120 ./out/tfd_run input/in.bin > out/run.log 2>&1 || RC=$?
+          echo "exit code: $RC (124 = timeout, 99 = crash report, 97 = arena exhausted)"
+          echo "log lines: $(wc -l < out/run.log)"
+          echo "imports seen: $(grep -c '^\[imp\]' out/run.log || true)"
+          echo "unimplemented imports hit: $(grep -c 'UNIMPLEMENTED' out/run.log || true)"
 
       - name: Encrypt
         if: always()
@@ -174,7 +201,7 @@ jobs:
         run: |
           set +x
           rm -f obj/*.err
-          tar -czf bundle.tar.gz obj out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/duplicates.txt out/link.err out/libtfd.so 2>/dev/null || true
+          tar -czf bundle.tar.gz obj out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/run.log out/libtfd.so 2>/dev/null || true
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in bundle.tar.gz -out bundle.enc -pass env:ENC_PASS
           rm -f bundle.tar.gz
           ls -lh bundle.enc | awk '{print "bundle size:", $5}'
