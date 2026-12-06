@@ -107,6 +107,7 @@ jobs:
           if [ -s obj/failed.txt ]; then
             echo "SMOKE TEST FAILED"
             cat obj/*.err | grep -E 'error' | sed -E 's/^.*error: //' | sort | uniq -c | sort -rn | head -40 > out/compile-errors.txt || true
+            head -25 out/compile-errors.txt
             exit 1
           fi
           echo "smoke test ok"
