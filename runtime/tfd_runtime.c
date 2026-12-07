@@ -13,6 +13,11 @@
 #include "recomp_types.h"
 #include <sys/mman.h>
 #include <ucontext.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <errno.h>
+#include <strings.h>
 #include <signal.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -900,9 +905,137 @@ typedef struct { const char *key; int argc; int cdecl_; impl_t fn; } hent;
 #define SC(n, c) { #n, c, 1, i_##n }
 #define Z(n, c)  { #n, c, 0, NULL }
 #define ZC(n, c) { #n, c, 1, NULL }
+#define GM16(va) (*(uint16_t *)HP(va))
+/* ---------- real file layer ----------
+ * Guest paths (C:\TFD\data\data000.cpk, relative names, either slash) map to $TFD_ROOT/<path> (default ./gamedata),
+ * with the "C:\TFD\" install prefix stripped and case-insensitive lookup. Overlapped reads complete synchronously. */
+#define MAXF 128
+typedef struct { int fd; uint64_t pos; } gfile_t;
+static gfile_t g_files[MAXF];
+static const char *g_root;
+static const char *groot(void) { if (!g_root) { g_root = getenv("TFD_ROOT"); if (!g_root || !*g_root) g_root = "./gamedata"; } return g_root; }
+static gfile_t *gfile_by_h(uint32_t h) { if (h < 0x4000u || h >= 0x4000u + MAXF * 4u || (h & 3u)) return NULL; gfile_t *f = &g_files[(h - 0x4000u) / 4u]; return f->fd ? f : NULL; }
+static int resolve_ci(char *path) {
+    if (access(path, F_OK) == 0) return 1;
+    char out[1100]; size_t ol = 0; const char *sp = path;
+    if (*sp == '/') { out[0] = '/'; ol = 1; sp++; } else { out[0] = '.'; out[1] = '/'; ol = 2; if (sp[0] == '.' && sp[1] == '/') sp += 2; }
+    out[ol] = 0;
+    while (*sp) {
+        char comp[256]; size_t c = 0, tl;
+        while (*sp && *sp != '/' && c < 255) comp[c++] = *sp++;
+        comp[c] = 0; while (*sp == '/') sp++;
+        char tr[1400]; snprintf(tr, sizeof tr, "%s%s", out, comp);
+        if (access(tr, F_OK) != 0) {
+            int found = 0; DIR *d = opendir(out);
+            if (d) { struct dirent *e; while ((e = readdir(d))) if (!strcasecmp(e->d_name, comp)) { snprintf(tr, sizeof tr, "%s%s", out, e->d_name); found = 1; break; } closedir(d); }
+            if (!found) return 0;
+        }
+        tl = strlen(tr); if (tl + 2 >= sizeof out) return 0;
+        memcpy(out, tr, tl); out[tl] = 0; if (*sp) { out[tl] = '/'; out[tl + 1] = 0; }
+    }
+    strncpy(path, out, 1099); path[1099] = 0; return 1;
+}
+static void map_path(const char *in, char *out, size_t n) {
+    char t[1024]; size_t k = 0, j = 0;
+    for (; in[k] && j < 1000; k++) { char ch = in[k] == '\\' ? '/' : in[k]; if (ch == '/' && j && t[j - 1] == '/') continue; t[j++] = ch; }
+    t[j] = 0; char *p = t;
+    if (p[0] && p[1] == ':') p += 2;
+    while (*p == '/') p++;
+    if (!strncasecmp(p, "TFD/", 4)) p += 4;
+    snprintf(out, n, "%s/%s", groot(), p);
+}
+static void mkdir_parents(char *path) { for (char *q = path + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(path, 0755); *q = '/'; } }
+static uint32_t gcreate(const char *name, uint32_t access, uint32_t disp) {
+    static unsigned logn; char path[1100]; map_path(name, path, sizeof path);
+    int wr = (access & 0x40000000u) != 0, fl = wr ? O_RDWR : O_RDONLY;
+    if (disp == 1) fl |= O_CREAT | O_EXCL; else if (disp == 2) fl |= O_CREAT | O_TRUNC; else if (disp == 4) fl |= O_CREAT; else if (disp == 5) fl |= O_TRUNC;
+    if (!(fl & O_CREAT)) resolve_ci(path); else mkdir_parents(path);
+    int fd = open(path, fl, 0644);
+    if (fd < 0 && wr && !(fl & O_CREAT)) { fd = open(path, O_RDONLY); }
+    if (logn++ < 80) L("[file] open '%s' disp=%u acc=0x%X -> %s", path, disp, access, fd >= 0 ? "OK" : strerror(errno));
+    if (fd < 0) { g_last_error = (errno == ENOENT) ? 2 : (errno == EEXIST ? 80 : 5); return 0xFFFFFFFFu; }
+    for (unsigned i = 0; i < MAXF; i++) if (!g_files[i].fd) { g_files[i].fd = fd; g_files[i].pos = 0; g_last_error = 0; return 0x4000u + i * 4u; }
+    close(fd); g_last_error = 4; return 0xFFFFFFFFu;
+}
+I(CreateFileG)  { return gcreate((char *)HP(A(0)), A(1), A(4)); }
+I(CreateFileWG) {
+    char nm[512]; uint32_t w = A(0); unsigned i = 0;
+    for (; i < 511 && GM16(w + 2 * i); i++) nm[i] = (char)GM16(w + 2 * i);
+    nm[i] = 0; return gcreate(nm, A(1), A(4));
+}
+static void ov_done(uint32_t ov, uint32_t n) {
+    MEM32(ov) = 0; MEM32(ov + 4) = n;
+    uint32_t ev = MEM32(ov + 0x10) & ~1u; gobj_t *o = ev ? gobj_by_handle(ev) : NULL; if (o) o->signaled = 1;
+}
+I(ReadFileG) {
+    uint32_t h = A(0), buf = A(1), n = A(2), pr = A(3), ov = A(4);
+    gfile_t *f = gfile_by_h(h);
+    if (!f) { if (pr) MEM32(pr) = 0; g_last_error = 6; return 0; }
+    uint64_t off = ov ? ((uint64_t)MEM32(ov + 8) | ((uint64_t)MEM32(ov + 12) << 32)) : f->pos;
+    ssize_t r = pread(f->fd, HP(buf), n, (off_t)off);
+    if (r < 0) { r = 0; g_last_error = 5; if (pr) MEM32(pr) = 0; return 0; }
+    if (ov) { f->pos = off + (uint64_t)r; ov_done(ov, (uint32_t)r); } else f->pos = off + (uint64_t)r;
+    if (pr) MEM32(pr) = (uint32_t)r;
+    return 1;
+}
+I(WriteFileG) {
+    uint32_t h = A(0), buf = A(1), n = A(2), pw = A(3), ov = A(4);
+    gfile_t *f = gfile_by_h(h);
+    if (!f) { if (h == 2 || h == 3) fwrite(HP(buf), 1, n, stderr); if (pw) MEM32(pw) = n; return 1; }
+    uint64_t off = ov ? ((uint64_t)MEM32(ov + 8) | ((uint64_t)MEM32(ov + 12) << 32)) : f->pos;
+    ssize_t r = pwrite(f->fd, HP(buf), n, (off_t)off);
+    if (r < 0) { g_last_error = 5; if (pw) MEM32(pw) = 0; return 0; }
+    f->pos = off + (uint64_t)r; if (ov) ov_done(ov, (uint32_t)r);
+    if (pw) MEM32(pw) = (uint32_t)r;
+    return 1;
+}
+static uint64_t gfile_size(gfile_t *f) { struct stat st; return fstat(f->fd, &st) == 0 ? (uint64_t)st.st_size : 0; }
+I(SetFilePointerG) {
+    gfile_t *f = gfile_by_h(A(0)); if (!f) { g_last_error = 6; return 0xFFFFFFFFu; }
+    int64_t d = (int64_t)(int32_t)A(1); if (A(2)) d = (int64_t)(((uint64_t)MEM32(A(2)) << 32) | (uint32_t)A(1));
+    uint32_t m = A(3); int64_t base = m == 0 ? 0 : m == 1 ? (int64_t)f->pos : (int64_t)gfile_size(f);
+    int64_t np = base + d; if (np < 0) { g_last_error = 131; return 0xFFFFFFFFu; }
+    f->pos = (uint64_t)np; if (A(2)) MEM32(A(2)) = (uint32_t)((uint64_t)np >> 32);
+    g_last_error = 0; return (uint32_t)np;
+}
+I(SetFilePointerExG) {
+    gfile_t *f = gfile_by_h(A(0)); if (!f) { g_last_error = 6; return 0; }
+    int64_t d = (int64_t)(((uint64_t)A(2) << 32) | A(1)); uint32_t m = A(4);
+    int64_t base = m == 0 ? 0 : m == 1 ? (int64_t)f->pos : (int64_t)gfile_size(f);
+    int64_t np = base + d; if (np < 0) { g_last_error = 131; return 0; }
+    f->pos = (uint64_t)np; if (A(3)) { MEM32(A(3)) = (uint32_t)np; MEM32(A(3) + 4) = (uint32_t)((uint64_t)np >> 32); }
+    return 1;
+}
+I(GetFileSizeG) {
+    gfile_t *f = gfile_by_h(A(0)); if (!f) { g_last_error = 6; return 0xFFFFFFFFu; }
+    uint64_t sz = gfile_size(f); if (A(1)) MEM32(A(1)) = (uint32_t)(sz >> 32);
+    g_last_error = 0; return (uint32_t)sz;
+}
+I(GetFileSizeExG) {
+    gfile_t *f = gfile_by_h(A(0)); if (!f) { g_last_error = 6; return 0; }
+    uint64_t sz = gfile_size(f); MEM32(A(1)) = (uint32_t)sz; MEM32(A(1) + 4) = (uint32_t)(sz >> 32); return 1;
+}
+I(SetEndOfFileG) { gfile_t *f = gfile_by_h(A(0)); if (!f) return 0; return ftruncate(f->fd, (off_t)f->pos) == 0; }
+I(CloseHandleG) { gfile_t *f = gfile_by_h(A(0)); if (f) { close(f->fd); f->fd = 0; } return 1; }
+I(GetFileTypeG) { return gfile_by_h(A(0)) ? 1u : 2u; }
+I(GetOverlappedResultG) { if (A(2)) MEM32(A(2)) = MEM32(A(1) + 4); return 1; }
+I(GetFileAttributesAG) {
+    char path[1100]; map_path((char *)HP(A(0)), path, sizeof path); resolve_ci(path);
+    struct stat st; if (stat(path, &st) != 0) { g_last_error = 2; return 0xFFFFFFFFu; }
+    return S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
+}
+I(CreateDirectoryAG) { char path[1100]; map_path((char *)HP(A(0)), path, sizeof path); mkdir_parents(path); return mkdir(path, 0755) == 0 || errno == EEXIST; }
+I(DeleteFileAG) { char path[1100]; map_path((char *)HP(A(0)), path, sizeof path); resolve_ci(path); return unlink(path) == 0; }
+
 static const hent HT[] = {
     /* threads / sync / file enumeration overrides (first match wins) */
     { "TryEnterCriticalSection", 1, 0, i_TryEnterCriticalSection },
+    { "CreateFileA", 7, 0, i_CreateFileG }, { "CreateFileW", 7, 0, i_CreateFileWG }, { "ReadFile", 5, 0, i_ReadFileG }, { "WriteFile", 5, 0, i_WriteFileG },
+    { "SetFilePointer", 4, 0, i_SetFilePointerG }, { "SetFilePointerEx", 5, 0, i_SetFilePointerExG },
+    { "GetFileSize", 2, 0, i_GetFileSizeG }, { "GetFileSizeEx", 2, 0, i_GetFileSizeExG }, { "SetEndOfFile", 1, 0, i_SetEndOfFileG },
+    { "CloseHandle", 1, 0, i_CloseHandleG }, { "GetFileType", 1, 0, i_GetFileTypeG }, { "GetOverlappedResult", 4, 0, i_GetOverlappedResultG },
+    { "GetFileAttributesA", 1, 0, i_GetFileAttributesAG }, { "CreateDirectoryA", 2, 0, i_CreateDirectoryAG }, { "DeleteFileA", 1, 0, i_DeleteFileAG },
+    { "FlushFileBuffers", 1, 0, i_Ret1 },
     { "GetWindowLongA", 2, 0, i_Nop0 }, { "SetWindowLongA", 3, 0, i_Nop0 }, { "OpenThread", 3, 0, i_Nop0 }, { "CoUninitialize", 0, 0, i_Nop0 },
     { "CreateThread", 6, 0, i_CreateThreadG }, { "ResumeThread", 1, 0, i_ResumeThreadG },
     { "GetExitCodeThread", 2, 0, i_GetExitCodeThreadG },
