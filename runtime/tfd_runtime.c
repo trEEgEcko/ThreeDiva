@@ -776,6 +776,16 @@ static void d3d_trampoline(void) {
         default: break;
     } else if (cls == C_TEX || cls == C_SURF) {
         unsigned lock = cls == C_TEX ? 19 : 13;
+        { uint32_t dims = MEM32(th + 12), w = dims & 0xFFFF, h = dims >> 16; if (!w) w = 1; if (!h) h = 1;
+          if (cls == C_TEX && m == 13) r = 1;                                   /* GetLevelCount */
+          else if (cls == C_TEX && m == 10) r = 3;                              /* GetType: TEXTURE */
+          else if (cls == C_SURF && m == 10) r = 1;                             /* GetType: SURFACE */
+          else if ((cls == C_TEX && m == 17) || (cls == C_SURF && m == 12)) {   /* GetLevelDesc / GetDesc */
+              uint32_t d = cls == C_TEX ? A(2) : A(1);
+              if (d) { gzero(d, 32); MEM32(d) = 21; MEM32(d + 4) = 1; MEM32(d + 12) = 1; MEM32(d + 0x18) = w; MEM32(d + 0x1C) = h; }
+          } else if (cls == C_TEX && m == 18) {                                 /* GetSurfaceLevel */
+              if (A(2)) MEM32(A(2)) = d3d_surface(w, h);
+          } }
         if (m == lock) {                                                       /* LockRect */
             uint32_t out = cls == C_TEX ? A(2) : A(1), dims = MEM32(th + 12), w = dims & 0xFFFF, h = dims >> 16;
             if (!MEM32(th + 8)) MEM32(th + 8) = galloc(cap_bytes(w, h));
@@ -848,6 +858,31 @@ I(GetSystemMetrics) {
 I(DirectInput8Create) { if (A(3)) MEM32(A(3)) = g_steam_obj[4]; L("[dinput] DirectInput8Create -> fake IDirectInput8 0x%08X", g_steam_obj[4]); return 0; }
 I(XInputNotConnected) { return 1167; }                 /* ERROR_DEVICE_NOT_CONNECTED */
 I(D3DXFail) { return 0x8876086Cu; }                    /* D3DERR_INVALIDCALL */
+/* D3DX texture creation for the null renderer: real objects with backing memory, so locks/lookups work */
+static void dds_dims(uint32_t data, uint32_t size, uint32_t *w, uint32_t *h) {
+    if (data && size >= 20 && MEM32(data) == 0x20534444u) { *h = MEM32(data + 12); *w = MEM32(data + 16); }
+    if (!*w || *w > 8192) *w = 4;
+    if (!*h || *h > 8192) *h = 4;
+}
+I(D3DXCreateTextureG) {                                    /* (dev, w, h, mips, usage, fmt, pool, ppTex) */
+    uint32_t w = A(1), h = A(2);
+    if (!w || w > 8192) w = 4; if (!h || h > 8192) h = 4;
+    if (A(7)) MEM32(A(7)) = d3d_new(C_TEX, 0, w, h);
+    L("[d3dx] D3DXCreateTexture %ux%u fmt=%u -> OK", w, h, A(5));
+    return 0;
+}
+I(D3DXCreateTexFromMemG) {                                 /* (dev, data, size, w, h, mips, usage, fmt, pool, filt, mipf, key, info, pal, ppTex) */
+    uint32_t w = A(3), h = A(4); dds_dims(A(1), A(2), &w, &h);
+    if (A(14)) MEM32(A(14)) = d3d_new(C_TEX, 0, w, h);
+    L("[d3dx] D3DXCreateTextureFromFileInMemoryEx %ux%u size=%u -> OK", w, h, A(2));
+    return 0;
+}
+I(D3DXCreateCubeFromMemG) {                                /* (dev, data, size, edge, mips, usage, fmt, pool, filt, mipf, key, info, pal, ppCube) */
+    uint32_t w = A(3), h = A(3); dds_dims(A(1), A(2), &w, &h);
+    if (A(13)) MEM32(A(13)) = d3d_new(C_TEX, 0, w, w);
+    L("[d3dx] D3DXCreateCubeTextureFromFileInMemoryEx %u size=%u -> OK", w, A(2));
+    return 0;
+}
 I(SteamAPI_Init)   { return 1; }
 I(Nop0)            { return 0; }
 I(SteamApps)       { return g_steam_obj[0]; }
@@ -908,9 +943,9 @@ static const hent HT[] = {
     S(CoInitialize,1), S(CoTaskMemAlloc,1), S(CoTaskMemFree,1),
     { "VirtualAlloc", 4, 0, i_VirtualAlloc }, { "VirtualFree", 3, 0, i_VirtualFree },
     { "XINPUT1_3#2", 2, 0, i_XInputNotConnected }, { "XINPUT1_3#3", 2, 0, i_XInputNotConnected },
-    { "D3DXCreateTexture", 8, 0, i_D3DXFail },
-    { "D3DXCreateTextureFromFileInMemoryEx", 15, 0, i_D3DXFail },
-    { "D3DXCreateCubeTextureFromFileInMemoryEx", 14, 0, i_D3DXFail },
+    { "D3DXCreateTexture", 8, 0, i_D3DXCreateTextureG },
+    { "D3DXCreateTextureFromFileInMemoryEx", 15, 0, i_D3DXCreateTexFromMemG },
+    { "D3DXCreateCubeTextureFromFileInMemoryEx", 14, 0, i_D3DXCreateCubeFromMemG },
     { "CoInitializeEx", 2, 0, i_CoInitialize }, { "OleInitialize", 1, 0, i_CoInitialize },
     S(Direct3DCreate9,1),
     { "CreateMutexA", 3, 0, i_CreateHandle }, { "CreateEventA", 4, 0, i_CreateHandle },
