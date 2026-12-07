@@ -776,6 +776,8 @@ static void d3d_trampoline(void) {
         MEM32(A(3)) = MEM32(th + 8) + A(1);
     }
 done:
+    { static unsigned vn; if (vn < 600 && !(cls == C_DEV && (m == 17 || m == 1 || m == 2))) { vn++;
+        L("[d3dv] c%u m%u from 0x%08X (%08X,%08X,%08X,%08X) -> %08X", cls, m, g_cur_func, A(1), A(2), A(3), A(4), r); } }
     if (cls >= D3D_NCLASS || m >= D3D_NM[cls]) { L("[d3d] bad slot %u/%u", cls, m); }
     else if (!(g_d3d_seen & (1u << 31)) || 1) {
         static uint8_t seen[D3D_NCLASS][D3D_NMETH];
@@ -854,6 +856,7 @@ typedef struct { const char *key; int argc; int cdecl_; impl_t fn; } hent;
 static const hent HT[] = {
     /* threads / sync / file enumeration overrides (first match wins) */
     { "TryEnterCriticalSection", 1, 0, i_TryEnterCriticalSection },
+    { "GetWindowLongA", 2, 0, i_Nop0 }, { "SetWindowLongA", 3, 0, i_Nop0 }, { "OpenThread", 3, 0, i_Nop0 }, { "CoUninitialize", 0, 0, i_Nop0 },
     { "CreateThread", 6, 0, i_CreateThreadG }, { "ResumeThread", 1, 0, i_ResumeThreadG },
     { "GetExitCodeThread", 2, 0, i_GetExitCodeThreadG },
     { "CreateEventA", 4, 0, i_CreateEventG }, { "CreateEventW", 4, 0, i_CreateEventG },
