@@ -9,6 +9,9 @@ on:
       opt:
         description: "Optimization flag"
         default: "-O1"
+      include_obj:
+        description: "Put obj/*.o in the encrypted bundle (true = big upload, only for disassembly)"
+        default: "false"
 
 permissions:
   contents: read
@@ -58,6 +61,29 @@ jobs:
           [ "$(stat -c%s input/in.bin)" = "$TFD_EXE_SIZE" ] || { echo "Input size mismatch"; exit 1; }
           echo "$TFD_EXE_SHA256  input/in.bin" | sha256sum -c - > /dev/null || { echo "Input hash mismatch"; exit 1; }
           echo "input ok"
+
+      # Optional secret TFD_DATA_URL: direct link to a .zip/.tar holding the game's data folder (data000.cpk ...).
+      # Nothing from it is printed or uploaded; it only feeds the headless smoke run (TFD_ROOT).
+      - name: Fetch game data (optional)
+        env:
+          TFD_DATA_URL: ${{ secrets.TFD_DATA_URL }}
+        run: |
+          set +x
+          mkdir -p gamedata
+          if [ -z "$TFD_DATA_URL" ]; then echo "no game data secret set"; exit 0; fi
+          curl -fsSL "$TFD_DATA_URL" -o data.bin || { echo "data download failed"; exit 0; }
+          if unzip -tq data.bin > /dev/null 2>&1; then unzip -q -o data.bin -d gamedata; else tar -xf data.bin -C gamedata || echo "data extract failed"; fi
+          rm -f data.bin
+          P=$(find gamedata -maxdepth 5 -iname 'data000.cpk' | head -1)
+          if [ -z "$P" ]; then echo "data000.cpk not found in archive"; exit 0; fi
+          D=$(dirname "$P")
+          if [ "$(basename "$D" | tr 'A-Z' 'a-z')" = "data" ]; then
+            ROOT=$(dirname "$D")
+          else
+            mkdir -p gamedata_root && ln -sfn "$GITHUB_WORKSPACE/$D" gamedata_root/data && ROOT=gamedata_root
+          fi
+          echo "TFD_ROOT=$GITHUB_WORKSPACE/$ROOT" >> "$GITHUB_ENV"
+          echo "game data ok: $(ls "$D" | wc -l) entries, $(du -sh "$D" | cut -f1)"
 
       # Output goes to files only: public logs stay empty of game details.
       - name: Generate
@@ -188,7 +214,7 @@ jobs:
           set +x
           [ -x out/tfd_run ] || { echo "no tfd_run"; exit 0; }
           RC=0
-          timeout 120 ./out/tfd_run input/in.bin > out/run.log 2>&1 || RC=$?
+          timeout 180 ./out/tfd_run input/in.bin > out/run.log 2>&1 || RC=$?
           echo "exit code: $RC (124 = timeout, 99 = crash report, 97 = arena exhausted)"
           echo "log lines: $(wc -l < out/run.log)"
           echo "imports seen: $(grep -c '^\[imp\]' out/run.log || true)"
@@ -201,7 +227,8 @@ jobs:
         run: |
           set +x
           rm -f obj/*.err
-          tar -czf bundle.tar.gz obj out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/run.log out/libtfd.so 2>/dev/null || true
+          OBJ=""; [ "${{ inputs.include_obj }}" = "true" ] && OBJ="obj"
+          tar -czf bundle.tar.gz $OBJ out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/run.log out/libtfd.so 2>/dev/null || true
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in bundle.tar.gz -out bundle.enc -pass env:ENC_PASS
           rm -f bundle.tar.gz
           ls -lh bundle.enc | awk '{print "bundle size:", $5}'
