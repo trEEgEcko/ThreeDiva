@@ -88,7 +88,22 @@ static void build_sorted(void) {
     for (uint32_t i = 0; i < recomp_dispatch_count; i++) g_sorted[i] = &recomp_dispatch_table[i];
     qsort(g_sorted, recomp_dispatch_count, sizeof(*g_sorted), cmp_entry);
 }
+static void null_call(void) {
+    static unsigned n;
+    if (n++ >= 6) { g_esp += 4; g_eax = 0; return; }
+    L("[null-call] call to VA 0 from 0x%08X (ret addr on stack 0x%08X)", g_cur_func, MEM32(g_esp));
+    L("  eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X",
+      g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi);
+    for (int k = 0; k < 10; k++) L("  [esp+%02X] = %08X", k * 4, MEM32(g_esp + (uint32_t)(k * 4)));
+    L("  last indirect calls (target <- caller):");
+    for (int k = 0; k < 12; k++) {
+        uint32_t i = (g_icall_trace_idx - 1 - (uint32_t)k) & (ICALL_TRACE_SIZE - 1);
+        if (g_icall_trace[i]) L("    0x%08X <- 0x%08X", g_icall_trace[i], g_icall_from[i]);
+    }
+    g_esp += 4; g_eax = 0;
+}
 recomp_func_t recomp_lookup(uint32_t va) {
+    if (va == 0) return null_call;
     int lo = 0, hi = (int)recomp_dispatch_count - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
@@ -572,6 +587,8 @@ done:
 I(Direct3DCreate9) {
     d3d_init_vtables();
     g_d3d_obj = d3d_new(C_D3D, 0, 0, 0);
+    L("[d3d] Direct3DCreate9(%u) -> obj 0x%08X vtbl 0x%08X slot4 0x%08X slot16 0x%08X",
+      A(0), g_d3d_obj, MEM32(g_d3d_obj), MEM32(MEM32(g_d3d_obj) + 16), MEM32(MEM32(g_d3d_obj) + 64));
     return g_d3d_obj;
 }
 
