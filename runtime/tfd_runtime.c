@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <ucontext.h>
 #include <signal.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
@@ -103,8 +104,10 @@ static void null_call(void) {
     }
     g_esp += 4; g_eax = 0;
 }
+static void ghint_lookup(void);
 recomp_func_t recomp_lookup(uint32_t va) {
     if (va == 0) return null_call;
+    ghint_lookup();
     int lo = 0, hi = (int)recomp_dispatch_count - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
@@ -448,6 +451,19 @@ I(WaitMultiG) {
         gsleep_ms(1);
     }
 }
+static void on_watch(int sig) {
+    (void)sig;
+    L("[watch] cur_t=%d cur_func=0x%08X esp=0x%08X eax=0x%08X", g_cur_t, g_cur_func, g_esp, g_eax);
+    for (int i = 0; i < MAXT; i++) if (g_thr[i].state)
+        L("[watch]   thr%d tid=%u state=%d func=0x%08X start=0x%08X wake_in=%lldms", i, g_thr[i].tid, g_thr[i].state,
+          i == g_cur_t ? g_cur_func : g_thr[i].cur_func, g_thr[i].start, (long long)((int64_t)(g_thr[i].wake - now_ns()) / 1000000));
+    for (unsigned k = 0; k < 8 && k < g_ring_n; k++) { unsigned idx = g_ring[(g_ring_n - 1 - k) & 31]; L("[watch]   last import[%u] %s!%s", k, tfd_imp_table[idx].dll, tfd_imp_table[idx].name); }
+}
+static void ghint_lookup(void) {
+    static unsigned n;
+    if (!g_thr_init || (++n & 255u)) return;
+    g_thr[g_cur_t].wake = 0; gsched();
+}
 I(Sleep)   { gsleep_ms(A(0)); return 0; }
 I(SleepEx) { gsleep_ms(A(0)); return 0; }
 I(SwitchToThread) { gthr_ensure(); g_thr[g_cur_t].wake = 0; gsched(); return 0; }
@@ -457,7 +473,7 @@ I(timeEndPeriod)   { return 0; }
 
 I(GetLastError) { return g_last_error; }
 I(SetLastError) { g_last_error = A(0); return 0; }
-I(GetCurrentThreadId)  { return MEM32(g_fs_base + 0x24); }
+I(GetCurrentThreadId)  { return MEM32(g_fs_base + 0x24) ? MEM32(g_fs_base + 0x24) : 0x1111u; }
 I(GetCurrentProcessId) { return 0x2222; }
 I(GetCurrentProcess)   { return 0xFFFFFFFFu; }
 I(GetCurrentThread)    { return 0xFFFFFFFEu; }
@@ -477,11 +493,18 @@ I(ExitThread)     {
 }
 
 /* critical sections: single threaded bring-up, no-ops */
-I(InitializeCriticalSection) { return 0; }
-I(InitializeCriticalSectionAndSpinCount) { return 1; }
+static void cs_init(uint32_t cs) { if (cs) { MEM32(cs + 4) = 0xFFFFFFFFu; MEM32(cs + 8) = 0; MEM32(cs + 0xC) = 0; } }
+I(InitializeCriticalSection) { cs_init(A(0)); return 0; }
+I(InitializeCriticalSectionAndSpinCount) { cs_init(A(0)); return 1; }
 I(SetCriticalSectionSpinCount) { return 0; }
-I(EnterCriticalSection) { return 0; }
-I(LeaveCriticalSection) { return 0; }
+static int cs_try(uint32_t cs) {
+    uint32_t tid = MEM32(g_fs_base + 0x24) ? MEM32(g_fs_base + 0x24) : 0x1111u, own = MEM32(cs + 0xC);
+    if (own == 0 || own == tid) { MEM32(cs + 0xC) = tid; MEM32(cs + 8) = MEM32(cs + 8) + 1; return 1; }
+    return 0;
+}
+I(EnterCriticalSection) { uint32_t cs = A(0); while (!cs_try(cs)) gsleep_ms(0); return 0; }
+I(TryEnterCriticalSection) { return (uint32_t)cs_try(A(0)); }
+I(LeaveCriticalSection) { uint32_t cs = A(0); uint32_t r = MEM32(cs + 8); if (r) r--; MEM32(cs + 8) = r; if (!r) MEM32(cs + 0xC) = 0; return 0; }
 I(DeleteCriticalSection) { return 0; }
 
 /* TLS */
@@ -830,6 +853,7 @@ typedef struct { const char *key; int argc; int cdecl_; impl_t fn; } hent;
 #define ZC(n, c) { #n, c, 1, NULL }
 static const hent HT[] = {
     /* threads / sync / file enumeration overrides (first match wins) */
+    { "TryEnterCriticalSection", 1, 0, i_TryEnterCriticalSection },
     { "CreateThread", 6, 0, i_CreateThreadG }, { "ResumeThread", 1, 0, i_ResumeThreadG },
     { "GetExitCodeThread", 2, 0, i_GetExitCodeThreadG },
     { "CreateEventA", 4, 0, i_CreateEventG }, { "CreateEventW", 4, 0, i_CreateEventG },
@@ -1123,6 +1147,8 @@ int main(int argc, char **argv) {
     sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
+    { struct sigaction wa; memset(&wa, 0, sizeof wa); wa.sa_handler = on_watch; wa.sa_flags = SA_ONSTACK | SA_RESTART; sigaction(SIGALRM, &wa, NULL);
+      struct itimerval it = { { 20, 0 }, { 20, 0 } }; setitimer(ITIMER_REAL, &it, NULL); }
 
     build_sorted();
     L("[init] dispatch entries: %u", recomp_dispatch_count);
