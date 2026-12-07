@@ -313,7 +313,9 @@ typedef struct {
     double st[8]; uint64_t mm[8]; uint8_t xmm[sizeof g_xmm];
     uint32_t tls[256];
     uint64_t wake;                     /* not runnable before this time (ns) */
+    uint32_t wait_h; int wait_kind;    /* what it is blocked on (watchdog info): 1 wait, 2 sleep */
 } gthread_t;
+static uint64_t g_nread, g_bread, g_npresent, g_ndraw, g_nbegin, g_nclear;
 static gthread_t g_thr[MAXT];
 static int g_cur_t, g_thr_init;
 static uint32_t g_hctr;
@@ -435,8 +437,9 @@ I(WaitSingleG) {
     uint32_t h = A(0), ms = A(1); uint64_t t0 = now_ns();
     gthr_ensure();
     for (;;) {
-        if (gobj_try(h)) return 0;
-        if (ms != 0xFFFFFFFFu && now_ns() - t0 >= (uint64_t)ms * 1000000ull) return 258;
+        if (gobj_try(h)) { g_thr[g_cur_t].wait_kind = 0; return 0; }
+        if (ms != 0xFFFFFFFFu && now_ns() - t0 >= (uint64_t)ms * 1000000ull) { g_thr[g_cur_t].wait_kind = 0; return 258; }
+        g_thr[g_cur_t].wait_h = h; g_thr[g_cur_t].wait_kind = 1;
         gsleep_ms(1);
     }
 }
@@ -462,6 +465,16 @@ static void on_watch(int sig) {
     for (int i = 0; i < MAXT; i++) if (g_thr[i].state)
         L("[watch]   thr%d tid=%u state=%d func=0x%08X start=0x%08X wake_in=%lldms", i, g_thr[i].tid, g_thr[i].state,
           i == g_cur_t ? g_cur_func : g_thr[i].cur_func, g_thr[i].start, (long long)((int64_t)(g_thr[i].wake - now_ns()) / 1000000));
+    L("[watch] stats: reads=%llu bytes=%llu presents=%llu draws=%llu beginscene=%llu clears=%llu",
+      (unsigned long long)g_nread, (unsigned long long)g_bread, (unsigned long long)g_npresent, (unsigned long long)g_ndraw, (unsigned long long)g_nbegin, (unsigned long long)g_nclear);
+    for (int i = 0; i < MAXT; i++) if (g_thr[i].state == 1) {
+        uint32_t sp = i == g_cur_t ? g_esp : g_thr[i].esp; char buf[256]; int n = 0, off = 0;
+        if (g_thr[i].wait_kind == 1) { gobj_t *o = gobj_by_handle(g_thr[i].wait_h); off += snprintf(buf + off, sizeof buf - off, "waits h=0x%X %s%s ", g_thr[i].wait_h,
+              o ? (o->type == 1 ? "event" : "sem") : "thread/other", o ? (o->type == 1 ? (o->signaled ? "(set)" : "(unset)") : (o->count > 0 ? "(>0)" : "(0)")) : ""); }
+        off += snprintf(buf + off, sizeof buf - off, "chain:");
+        for (uint32_t a = sp; a < sp + 0x600 && n < 8 && off < 220; a += 4) { uint32_t v = MEM32(a); if (v >= 0x002D1000u && v < 0x00A00000u) { off += snprintf(buf + off, sizeof buf - off, " %X", v); n++; } }
+        L("[watch]   thr%d %s", i, buf);
+    }
     for (unsigned k = 0; k < 8 && k < g_ring_n; k++) { unsigned idx = g_ring[(g_ring_n - 1 - k) & 31]; L("[watch]   last import[%u] %s!%s", k, tfd_imp_table[idx].dll, tfd_imp_table[idx].name); }
 }
 static void ghint_lookup(void) {
@@ -736,6 +749,7 @@ static void d3d_trampoline(void) {
         if (m == 2) { r = MEM32(th + 16) ? --MEM32(th + 16) : 0; goto done; }
         if (m == 0) { MEM32(A(2)) = 0; r = 0x80004002u; goto done; }
     }
+    if (cls == C_DEV) { if (m >= 81 && m <= 84) g_ndraw++; else if (m == 41) g_nbegin++; else if (m == 43) g_nclear++; }
     if (cls == C_D3D) switch (m) {
         case 4:  r = 1; break;                                        /* GetAdapterCount */
         case 5:  gzero(A(3), 1100); strcpy((char *)HP(A(3) + 512), "Null D3D9"); strcpy((char *)HP(A(3)), "null.dll"); break;
@@ -763,7 +777,7 @@ static void d3d_trampoline(void) {
         case 8:  fill_mode(A(2)); break;                              /* GetDisplayMode */
         case 14: MEM32(A(2)) = d3d_new(C_GEN, 0, 0, 0); break;        /* GetSwapChain */
         case 15: r = 1; break;                                        /* GetNumberOfSwapChains */
-        case 17: usleep(16000); break;                                /* Present: pace to ~60 Hz */
+        case 17: if (g_npresent++ < 3 || (g_npresent % 300) == 0) L("[d3d] Present #%llu (draws so far %llu)", (unsigned long long)g_npresent, (unsigned long long)g_ndraw); usleep(16000); break;   /* Present: pace to ~60 Hz */
         case 18: if (!g_d3d_backbuf) g_d3d_backbuf = d3d_surface(1280, 720); MEM32(A(4)) = g_d3d_backbuf; break;
         case 13: MEM32(A(2)) = d3d_new(C_GEN, 0, 0, 0); break;        /* CreateAdditionalSwapChain */
         case 23: MEM32(A(7)) = d3d_new(C_TEX, 0, A(1), A(2)); break;  /* CreateTexture */
@@ -974,6 +988,7 @@ I(ReadFileG) {
     uint64_t off = ov ? ((uint64_t)MEM32(ov + 8) | ((uint64_t)MEM32(ov + 12) << 32)) : f->pos;
     ssize_t r = pread(f->fd, HP(buf), n, (off_t)off);
     if (r < 0) { r = 0; g_last_error = 5; if (pr) MEM32(pr) = 0; return 0; }
+    g_nread++; g_bread += (uint64_t)r;
     if (ov) { f->pos = off + (uint64_t)r; ov_done(ov, (uint32_t)r); } else f->pos = off + (uint64_t)r;
     if (pr) MEM32(pr) = (uint32_t)r;
     return 1;
@@ -1331,7 +1346,7 @@ int main(int argc, char **argv) {
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL); sigaction(SIGABRT, &sa, NULL);
     { struct sigaction wa; memset(&wa, 0, sizeof wa); wa.sa_handler = on_watch; wa.sa_flags = SA_ONSTACK | SA_RESTART; sigaction(SIGALRM, &wa, NULL);
-      struct itimerval it = { { 20, 0 }, { 20, 0 } }; setitimer(ITIMER_REAL, &it, NULL); }
+      struct itimerval it = { { 10, 0 }, { 10, 0 } }; setitimer(ITIMER_REAL, &it, NULL); }
 
     build_sorted();
     L("[init] dispatch entries: %u", recomp_dispatch_count);
