@@ -138,6 +138,11 @@ static void imp_trampoline(void) {
 #define STEAM_VA_BASE  0x7F800000u
 static unsigned g_steam_idx;
 static void steam_trampoline(void);
+#define D3D_VA_BASE 0x7F900000u
+#define D3D_NCLASS  8
+#define D3D_NMETH   128
+static unsigned g_d3d_idx;
+static void d3d_trampoline(void);
 /* The exe on disk can be a memory dump: its IAT (and pointers cached in .data) hold REAL
  * DLL addresses from the machine it was dumped on. Before we patch the IAT we remember the
  * original value of each slot; any call to such an address is routed to that import. */
@@ -175,6 +180,10 @@ static void diag_foreign(uint32_t va) {
     if (!found) L("[foreign] 0x%08X not stored in data sections (computed at runtime?)", va);
 }
 recomp_func_t recomp_lookup_import(uint32_t va) {
+    if (va >= D3D_VA_BASE && va < D3D_VA_BASE + D3D_NCLASS * D3D_NMETH * 8u) {
+        g_d3d_idx = (va - D3D_VA_BASE) / 8u;
+        return d3d_trampoline;
+    }
     if (va >= STEAM_VA_BASE && va < STEAM_VA_BASE + STEAM_NIFACE * STEAM_NMETH * 8u) {
         g_steam_idx = (va - STEAM_VA_BASE) / 8u;
         return steam_trampoline;
@@ -204,6 +213,7 @@ static void steam_trampoline(void) {
         L("[steam] %s::vfn[%u] called from 0x%08X (argc assumed %u)", steam_name[i], m, g_cur_func, steam_argc[i][m]);
     }
     g_eax = 0;
+    if (i == 2 && m == 23) { static uint32_t lang; if (!lang) lang = gstr("english"); g_eax = lang; }   /* GetSteamUILanguage */
     g_esp += 4 + 4u * steam_argc[i][m];
 }
 static void steam_init_objects(void) {
@@ -438,9 +448,165 @@ I(WriteFile) {
     return 1;
 }
 I(CloseHandle) { return 1; }
-I(CreateFileA) { g_last_error = 2; return 0xFFFFFFFFu; }
 I(CreateFileW) { log_w("[file] CreateFileW ", A(0)); g_last_error = 2; return 0xFFFFFFFFu; }
 I(OutputDebugStringW) { log_w("[dbg] ", A(0)); return 0; }
+
+
+/* ================= D3D9 "null renderer" =================
+ * COM objects: [0]=vtable [4]=class [8]=backing store VA [12]=packed w|h<<16 [16]=refcount.
+ * Methods are stdcall with `this` as the first stack arg: pop 4 + 4*(argc+1).
+ * Locks hand out real guest memory so the game can fill textures / buffers; nothing is drawn. */
+enum { C_D3D, C_DEV, C_TEX, C_SURF, C_BUF, C_GEN };
+static const uint8_t ARGC_D3D[17] = {2,0,0,1,0,3,2,4,2,5,6,6,5,4,3,1,6};
+static const uint8_t ARGC_DEV[119] = {
+    2,0,0,0,0,0,1,1,2,1, 3,3,1,2,2,0,1,4,4,2, 1,3,2,8,9,7,5,6,8,8, 4,2,2,2,5,3,6,2,2,1,
+    1,0,0,6,2,2,2,1,1,1, 1,2,2,2,2,2,2,2,2,2, 0,1,1,1,2,2,3,3,3,3, 1,2,2,1,1,1,1,1,0,1,
+    0,3,6,4,8,5,2,1,1,1, 1,2,1,1,3,3,3,3,3,3, 4,4,2,2,1,1,2,1,1,3, 3,3,3,3,3,3,3,1,2 };
+static const uint8_t ARGC_TEX[22]  = {2,0,0,1,4,3,1,1,0,0,0,1,0,0,1,0,0,2,2,4,1,1};
+static const uint8_t ARGC_SURF[17] = {2,0,0,1,4,3,1,1,0,0,0,2,1,3,0,1,1};
+static const uint8_t ARGC_BUF[14]  = {2,0,0,1,4,3,1,1,0,0,0,4,0,1};
+static const uint8_t ARGC_GEN[16]  = {2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+static const uint8_t *const D3D_ARGC[D3D_NCLASS] = { ARGC_D3D, ARGC_DEV, ARGC_TEX, ARGC_SURF, ARGC_BUF, ARGC_GEN };
+static const unsigned D3D_NM[D3D_NCLASS] = { 17, 119, 22, 17, 14, 16 };
+static uint32_t g_d3d_vt[D3D_NCLASS], g_d3d_obj, g_d3d_dev, g_d3d_backbuf, g_d3d_seen;
+
+static uint32_t d3d_new(unsigned cls, uint32_t backing, uint32_t w, uint32_t h) {
+    uint32_t o = galloc(32);
+    MEM32(o) = g_d3d_vt[cls]; MEM32(o + 4) = cls; MEM32(o + 8) = backing;
+    MEM32(o + 12) = (w & 0xFFFFu) | (h << 16); MEM32(o + 16) = 1;
+    return o;
+}
+static void d3d_init_vtables(void) {
+    for (unsigned c = 0; c <= C_GEN; c++) {
+        uint32_t vt = galloc(4 * D3D_NMETH);
+        for (unsigned m = 0; m < D3D_NM[c]; m++) MEM32(vt + 4 * m) = D3D_VA_BASE + (c * D3D_NMETH + m) * 8u;
+        g_d3d_vt[c] = vt;
+    }
+}
+static uint32_t cap_bytes(uint32_t w, uint32_t h) {
+    uint64_t n = (uint64_t)w * h * 4u; if (n < 64) n = 64; if (n > (16u << 20)) n = 16u << 20; return (uint32_t)n;
+}
+static void fill_caps(uint32_t p) {
+    gzero(p, 304);
+    MEM32(p + 0) = 1;            /* HAL */
+    MEM32(p + 8) = 0x20000;      /* Caps: READ_SCANLINE-ish */
+    MEM32(p + 20) = 0x80000001u; /* presentation intervals */
+    MEM32(p + 28) = 0x001BEBF0u; /* DevCaps: HW T&L, TLVERTEX in vid mem, etc. */
+    MEM32(p + 32) = 0x000F3F7Eu; MEM32(p + 36) = 0x07738191u; MEM32(p + 40) = 0xFF; MEM32(p + 44) = 0x3FFF;
+    MEM32(p + 48) = 0x3FFF; MEM32(p + 52) = 0xFF; MEM32(p + 56) = 0x4EF; MEM32(p + 60) = 0x1ECFFu;
+    MEM32(p + 64) = 0x3030303; MEM32(p + 68) = 0x3030303; MEM32(p + 76) = 0x3F;
+    MEM32(p + 88) = 4096; MEM32(p + 92) = 4096; MEM32(p + 96) = 512; MEM32(p + 100) = 8192;
+    MEM32(p + 104) = 8192; MEM32(p + 108) = 16; MEM32(p + 136) = 0x1FF; MEM32(p + 140) = 0x80008;
+    MEM32(p + 144) = 0xFFFFFFFFu; MEM32(p + 148) = 8; MEM32(p + 152) = 8; MEM32(p + 156) = 0x3FB;
+    MEM32(p + 160) = 8; MEM32(p + 164) = 6; MEM32(p + 168) = 4; MEM32(p + 172) = 255;
+    MEM32(p + 180) = 0x00FFFFFFu; MEM32(p + 184) = 0x00FFFFFFu; MEM32(p + 188) = 16; MEM32(p + 192) = 508;
+    MEM32(p + 196) = 0xFFFE0300u; MEM32(p + 200) = 256; MEM32(p + 204) = 0xFFFF0300u; MEM32(p + 240) = 4;
+}
+static void fill_mode(uint32_t p) { MEM32(p) = 1280; MEM32(p + 4) = 720; MEM32(p + 8) = 60; MEM32(p + 12) = 22; }
+static uint32_t d3d_surface(uint32_t w, uint32_t h) { return d3d_new(C_SURF, 0, w, h); }
+
+static void d3d_trampoline(void) {
+    unsigned i = g_d3d_idx, cls = i / D3D_NMETH, m = i % D3D_NMETH;
+    uint32_t th = A(0), r = 0, o;
+    uint32_t aobj = th ? MEM32(th + 4) : 0;
+    (void)aobj;
+    if (cls < D3D_NCLASS && m < D3D_NM[cls]) {
+        /* refcount / QI for every class */
+        if (m == 1) { r = ++MEM32(th + 16); goto done; }
+        if (m == 2) { r = MEM32(th + 16) ? --MEM32(th + 16) : 0; goto done; }
+        if (m == 0) { MEM32(A(2)) = 0; r = 0x80004002u; goto done; }
+    }
+    if (cls == C_D3D) switch (m) {
+        case 4:  r = 1; break;                                        /* GetAdapterCount */
+        case 5:  gzero(A(3), 1100); strcpy((char *)HP(A(3) + 512), "Null D3D9"); strcpy((char *)HP(A(3)), "null.dll"); break;
+        case 6:  r = 1; break;                                        /* GetAdapterModeCount */
+        case 7:  fill_mode(A(4)); break;                              /* EnumAdapterModes */
+        case 8:  fill_mode(A(2)); break;                              /* GetAdapterDisplayMode */
+        case 11: if (A(6)) MEM32(A(6)) = 1; break;                    /* CheckDeviceMultiSampleType */
+        case 14: fill_caps(A(3)); break;                              /* GetDeviceCaps */
+        case 15: r = 1; break;                                        /* GetAdapterMonitor */
+        case 16: o = g_d3d_dev ? g_d3d_dev : (g_d3d_dev = d3d_new(C_DEV, 0, 0, 0)); MEM32(A(6)) = o; break;  /* CreateDevice */
+        default: break;
+    } else if (cls == C_DEV) switch (m) {
+        case 4:  r = 0x40000000u; break;                              /* GetAvailableTextureMem */
+        case 6:  MEM32(A(1)) = g_d3d_obj; break;                      /* GetDirect3D */
+        case 7:  fill_caps(A(1)); break;                              /* GetDeviceCaps */
+        case 8:  fill_mode(A(2)); break;                              /* GetDisplayMode */
+        case 14: MEM32(A(2)) = d3d_new(C_GEN, 0, 0, 0); break;        /* GetSwapChain */
+        case 15: r = 1; break;                                        /* GetNumberOfSwapChains */
+        case 17: usleep(16000); break;                                /* Present: pace to ~60 Hz */
+        case 18: if (!g_d3d_backbuf) g_d3d_backbuf = d3d_surface(1280, 720); MEM32(A(4)) = g_d3d_backbuf; break;
+        case 13: MEM32(A(2)) = d3d_new(C_GEN, 0, 0, 0); break;        /* CreateAdditionalSwapChain */
+        case 23: MEM32(A(7)) = d3d_new(C_TEX, 0, A(1), A(2)); break;  /* CreateTexture */
+        case 24: MEM32(A(8)) = d3d_new(C_TEX, 0, A(1), A(2)); break;  /* CreateVolumeTexture */
+        case 25: MEM32(A(6)) = d3d_new(C_TEX, 0, A(1), A(1)); break;  /* CreateCubeTexture */
+        case 26: o = A(1); MEM32(A(5)) = d3d_new(C_BUF, galloc(o ? o : 16), o & 0xFFFF, o >> 16); break;   /* CreateVertexBuffer */
+        case 27: o = A(1); MEM32(A(5)) = d3d_new(C_BUF, galloc(o ? o : 16), o & 0xFFFF, o >> 16); break;   /* CreateIndexBuffer */
+        case 28: case 29: MEM32(A(7)) = d3d_surface(A(1), A(2)); break;       /* CreateRenderTarget / DepthStencil */
+        case 36: MEM32(A(5)) = d3d_surface(A(1), A(2)); break;                /* CreateOffscreenPlainSurface */
+        case 38: if (!g_d3d_backbuf) g_d3d_backbuf = d3d_surface(1280, 720); MEM32(A(2)) = g_d3d_backbuf; break;  /* GetRenderTarget */
+        case 40: MEM32(A(1)) = d3d_surface(1280, 720); break;                 /* GetDepthStencilSurface */
+        case 59: case 86: case 91: case 106: case 118: MEM32(A(2)) = d3d_new(C_GEN, 0, 0, 0); break;  /* StateBlock/Decl/VS/PS/Query */
+        case 61: MEM32(A(1)) = d3d_new(C_GEN, 0, 0, 0); break;                /* EndStateBlock */
+        case 64: MEM32(A(2)) = 0; break;                                      /* GetTexture */
+        default: break;
+    } else if (cls == C_TEX || cls == C_SURF) {
+        unsigned lock = cls == C_TEX ? 19 : 13;
+        if (m == lock) {                                                       /* LockRect */
+            uint32_t out = cls == C_TEX ? A(2) : A(1), dims = MEM32(th + 12), w = dims & 0xFFFF, h = dims >> 16;
+            if (!MEM32(th + 8)) MEM32(th + 8) = galloc(cap_bytes(w, h));
+            MEM32(out) = (w ? w : 1) * 4; MEM32(out + 4) = MEM32(th + 8);
+        }
+    } else if (cls == C_BUF && m == 11) {                                      /* Lock */
+        MEM32(A(3)) = MEM32(th + 8) + A(1);
+    }
+done:
+    if (cls >= D3D_NCLASS || m >= D3D_NM[cls]) { L("[d3d] bad slot %u/%u", cls, m); }
+    else if (!(g_d3d_seen & (1u << 31)) || 1) {
+        static uint8_t seen[D3D_NCLASS][D3D_NMETH];
+        if (!seen[cls][m]) { seen[cls][m] = 1; L("[d3d] class %u vfn[%u] from 0x%08X", cls, m, g_cur_func); }
+    }
+    g_eax = r;
+    g_esp += 4 + 4u * ((cls < D3D_NCLASS && m < D3D_NM[cls] ? D3D_ARGC[cls][m] : 0u) + 1u);
+}
+I(Direct3DCreate9) {
+    d3d_init_vtables();
+    g_d3d_obj = d3d_new(C_D3D, 0, 0, 0);
+    return g_d3d_obj;
+}
+
+/* ================= more Win32: handles, windows, display ================= */
+static uint32_t g_handle_ctr;
+I(CreateHandle)  { g_last_error = 0; return 0x400u + (++g_handle_ctr) * 4u; }
+I(Ret1)          { return 1; }
+I(GetExitCodeThread) { if (A(1)) MEM32(A(1)) = 0; return 1; }
+I(CreateWindowExA)   { return 0x5001; }
+I(RectDesktop)   { uint32_t p = A(1); MEM32(p) = 0; MEM32(p + 4) = 0; MEM32(p + 8) = 1280; MEM32(p + 12) = 720; return 1; }
+I(GetCursorPos)  { MEM32(A(0)) = 640; MEM32(A(0) + 4) = 360; return 1; }
+I(Hwnd5001)      { return 0x5001; }
+I(Hwnd5000)      { return 0x5000; }
+I(GetDC)         { return 0x7001; }
+I(GetDeviceCaps) {
+    switch (A(1)) { case 8: return 1280; case 10: return 720; case 12: return 32; case 14: return 1;
+                    case 88: case 90: return 96; case 116: return 60; default: return 0; }
+}
+I(LoadIconA)     { return 0x6001; }
+I(LoadCursorA)   { return 0x6002; }
+I(RegisterClassExA) { return 0xC001; }
+I(EnumDisplaySettingsA) {
+    uint32_t mode = A(1), p = A(2);
+    if (mode != 0 && mode != 0xFFFFFFFFu) return 0;
+    gzero(p + 36, 120);
+    MEM32(p + 104) = 32; MEM32(p + 108) = 1280; MEM32(p + 112) = 720; MEM32(p + 120) = 60;
+    return 1;
+}
+I(SHGetSpecialFolderPathA) { strcpy((char *)HP(A(1)), "C:\\Users\\Player\\Documents"); return 1; }
+I(CoCreateInstanceFail) { return 0x80040154u; }
+I(Fail80004005)  { return 0x80004005u; }
+I(CreateFileALog) {
+    static unsigned n; if (n++ < 40) L("[file] CreateFileA %s", (char *)HP(A(0)));
+    g_last_error = 2; return 0xFFFFFFFFu;
+}
 
 /* ================= USER32 / misc: log text of message boxes, fail the rest ================= */
 I(MessageBoxA) { L("[msgbox] %s | %s", (char *)HP(A(1)), A(2) ? (char *)HP(A(2)) : ""); return 1; }
@@ -495,7 +661,7 @@ static const hent HT[] = {
     S(GetACP,0), S(GetOEMCP,0), S(IsValidCodePage,1), S(GetCPInfo,2), S(MultiByteToWideChar,6),
     S(WideCharToMultiByte,8), S(GetStringTypeW,4), S(CompareStringW,6), S(LCMapStringW,6),
     S(GetStdHandle,1), S(SetStdHandle,2), S(GetFileType,1), S(GetConsoleCP,0), S(GetConsoleMode,2),
-    S(WriteFile,5), S(CloseHandle,1), S(CreateFileA,7), S(CreateFileW,7), S(OutputDebugStringW,1),
+    S(WriteFile,5), S(CloseHandle,1), { "CreateFileA", 7, 0, i_CreateFileALog }, S(CreateFileW,7), S(OutputDebugStringW,1),
     S(MessageBoxA,4), S(MessageBoxW,4), S(GetSystemMetrics,1), S(DirectInput8Create,5),
     S(CoInitialize,1), S(CoTaskMemAlloc,1), S(CoTaskMemFree,1),
     { "VirtualAlloc", 4, 0, i_VirtualAlloc }, { "VirtualFree", 3, 0, i_VirtualFree },
@@ -504,6 +670,22 @@ static const hent HT[] = {
     { "D3DXCreateTextureFromFileInMemoryEx", 15, 0, i_D3DXFail },
     { "D3DXCreateCubeTextureFromFileInMemoryEx", 14, 0, i_D3DXFail },
     { "CoInitializeEx", 2, 0, i_CoInitialize }, { "OleInitialize", 1, 0, i_CoInitialize },
+    S(Direct3DCreate9,1),
+    { "CreateMutexA", 3, 0, i_CreateHandle }, { "CreateEventA", 4, 0, i_CreateHandle },
+    { "CreateEventW", 4, 0, i_CreateHandle }, { "CreateSemaphoreA", 4, 0, i_CreateHandle },
+    { "CreateThread", 6, 0, i_CreateHandle },
+    { "SetEvent", 1, 0, i_Ret1 }, { "ResetEvent", 1, 0, i_Ret1 }, { "ReleaseMutex", 1, 0, i_Ret1 },
+    { "ReleaseSemaphore", 3, 0, i_Ret1 }, { "DestroyWindow", 1, 0, i_Ret1 }, { "ShowWindow", 2, 0, i_Ret1 },
+    { "UpdateWindow", 1, 0, i_Ret1 }, { "AdjustWindowRect", 3, 0, i_Ret1 }, { "SetWindowPos", 7, 0, i_Ret1 },
+    { "ClipCursor", 1, 0, i_Ret1 }, { "SetCursorPos", 2, 0, i_Ret1 }, { "ClientToScreen", 2, 0, i_Ret1 },
+    { "ScreenToClient", 2, 0, i_Ret1 }, { "UnregisterClassA", 2, 0, i_Ret1 },
+    { "WaitForSingleObject", 2, 0, i_Nop0 }, { "WaitForMultipleObjectsEx", 5, 0, i_Nop0 },
+    S(GetExitCodeThread,2), S(CreateWindowExA,12), { "GetClientRect", 2, 0, i_RectDesktop },
+    { "GetWindowRect", 2, 0, i_RectDesktop }, S(GetCursorPos,1),
+    { "GetForegroundWindow", 0, 0, i_Hwnd5001 }, { "GetDesktopWindow", 0, 0, i_Hwnd5000 },
+    S(GetDC,1), S(GetDeviceCaps,2), S(LoadIconA,2), S(LoadCursorA,2), S(RegisterClassExA,1),
+    S(EnumDisplaySettingsA,3), S(SHGetSpecialFolderPathA,4),
+    { "CoCreateInstance", 5, 0, i_CoCreateInstanceFail }, { "CreateStreamOnHGlobal", 3, 0, i_Fail80004005 },
     /* stubs (return 0, stack kept balanced) */
     Z(GetExitCodeThread,2), Z(WaitForMultipleObjectsEx,5), Z(CreateEventW,4), Z(CreateEventA,4),
     Z(ResetEvent,1), Z(SetEvent,1), Z(SetEndOfFile,1), Z(MoveFileA,2), Z(SetFilePointer,4),
