@@ -148,7 +148,7 @@ static void imp_trampoline(void) {
     g_eax = r;
     g_esp += 4 + (imp_cdecl[idx] || imp_argc[idx] < 0 ? 0 : 4u * (unsigned)imp_argc[idx]);
 }
-#define STEAM_NIFACE   4
+#define STEAM_NIFACE   5
 #define STEAM_NMETH    96
 #define STEAM_VA_BASE  0x7F800000u
 static unsigned g_steam_idx;
@@ -217,7 +217,7 @@ recomp_func_t recomp_lookup_import(uint32_t va) {
  * SteamUser()/SteamUtils()/SteamApps()/SteamUserStats() return a guest object whose vtable
  * slots are fake VAs; calling one lands in steam_trampoline (thiscall: we pop the return
  * address + steam_argc args). Unknown methods are logged with the guest caller. */
-static const char *const steam_name[STEAM_NIFACE] = { "ISteamApps", "ISteamUserStats", "ISteamUtils", "ISteamUser" };
+static const char *const steam_name[STEAM_NIFACE] = { "ISteamApps", "ISteamUserStats", "ISteamUtils", "ISteamUser", "IDirectInput8" };
 static uint32_t g_steam_obj[STEAM_NIFACE];
 static uint8_t  steam_argc[STEAM_NIFACE][STEAM_NMETH];   /* filled as methods are identified */
 static uint8_t  steam_seen[STEAM_NIFACE][STEAM_NMETH];
@@ -228,10 +228,18 @@ static void steam_trampoline(void) {
         L("[steam] %s::vfn[%u] called from 0x%08X (argc assumed %u)", steam_name[i], m, g_cur_func, steam_argc[i][m]);
     }
     g_eax = 0;
+    if (i == 4) {                                   /* IDirectInput8A */
+        if (m == 0) g_eax = 0x80004002u;            /* QueryInterface -> E_NOINTERFACE */
+        else if (m == 3) g_eax = 0x80004005u;       /* CreateDevice -> E_FAIL (no devices) */
+        else if (m == 7) g_eax = 0;                 /* Initialize */
+    }
     if (i == 2 && m == 23) { static uint32_t lang; if (!lang) lang = gstr("english"); g_eax = lang; }   /* GetSteamUILanguage */
     g_esp += 4 + 4u * steam_argc[i][m];
 }
 static void steam_init_objects(void) {
+    /* IDirectInput8A: 0 QI(2) 1 AddRef(0) 2 Release(0) 3 CreateDevice(3) 4 EnumDevices(4) 5 GetDeviceStatus(1)
+     * 6 RunControlPanel(2) 7 Initialize(2) 8 FindDevice(3) 9 EnumDevicesBySemantics(5) 10 ConfigureDevices(4) */
+    { static const uint8_t di[11] = {2,0,0,3,4,1,2,2,3,5,4}; memcpy(steam_argc[4], di, sizeof di); }
     for (unsigned i = 0; i < STEAM_NIFACE; i++) {
         uint32_t obj = galloc(8), vt = galloc(4 * STEAM_NMETH);
         MEM32(obj) = vt;
@@ -631,7 +639,7 @@ I(MessageBoxW) { log_w("[msgbox] ", A(1)); return 1; }
 I(GetSystemMetrics) {
     switch (A(0)) { case 0: return 1280; case 1: return 720; default: return 0; }
 }
-I(DirectInput8Create) { return 0x80004005u; }
+I(DirectInput8Create) { if (A(3)) MEM32(A(3)) = g_steam_obj[4]; L("[dinput] DirectInput8Create -> fake IDirectInput8 0x%08X", g_steam_obj[4]); return 0; }
 I(XInputNotConnected) { return 1167; }                 /* ERROR_DEVICE_NOT_CONNECTED */
 I(D3DXFail) { return 0x8876086Cu; }                    /* D3DERR_INVALIDCALL */
 I(SteamAPI_Init)   { return 1; }
@@ -800,8 +808,8 @@ static void patch_group(unsigned g, uint32_t start) {
 /* The linker lays the per-DLL IAT runs out back to back, one zero word between them, in import-lib
  * order. Observed for this exe (lengths 1,2,125,3,1,41,3,2,1,3,10,9). Verified before use. */
 static const char *const kIatOrder[] = {
-    "d3d9.dll", "GDI32.dll", "KERNEL32.dll", "OLEAUT32.dll", "SHELL32.dll", "USER32.dll",
-    "WINMM.dll", "XINPUT1_3.dll", "DINPUT8.dll", "d3dx9_43.dll", "ole32.dll", "steam_api.dll"
+    "DINPUT8.dll", "GDI32.dll", "KERNEL32.dll", "OLEAUT32.dll", "SHELL32.dll", "USER32.dll",
+    "WINMM.dll", "XINPUT1_3.dll", "d3d9.dll", "d3dx9_43.dll", "ole32.dll", "steam_api.dll"
 };
 static int patch_by_order(uint32_t k32) {
     enum { N = sizeof kIatOrder / sizeof kIatOrder[0] };
