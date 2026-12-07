@@ -740,7 +740,16 @@ static void d3d_trampoline(void) {
         case 11: if (A(6)) MEM32(A(6)) = 1; break;                    /* CheckDeviceMultiSampleType */
         case 14: fill_caps(A(3)); break;                              /* GetDeviceCaps */
         case 15: r = 1; break;                                        /* GetAdapterMonitor */
-        case 16: o = g_d3d_dev ? g_d3d_dev : (g_d3d_dev = d3d_new(C_DEV, 0, 0, 0)); MEM32(A(6)) = o; break;  /* CreateDevice */
+        case 16: { uint32_t pp = A(5);
+            if (pp) {
+                L("[d3d] CreateDevice PP in : W=%u H=%u fmt=%u cnt=%u ms=%u swap=%u hwnd=0x%X windowed=%u autods=%u dsfmt=%u flags=0x%X hz=%u pi=0x%X",
+                  MEM32(pp), MEM32(pp+4), MEM32(pp+8), MEM32(pp+12), MEM32(pp+16), MEM32(pp+24), MEM32(pp+28), MEM32(pp+32), MEM32(pp+36), MEM32(pp+40), MEM32(pp+44), MEM32(pp+48), MEM32(pp+52));
+                if (!MEM32(pp))      MEM32(pp)      = 1280;
+                if (!MEM32(pp + 4))  MEM32(pp + 4)  = 720;
+                if (!MEM32(pp + 8))  MEM32(pp + 8)  = 22;     /* X8R8G8B8 */
+                if (!MEM32(pp + 12)) MEM32(pp + 12) = 1;
+            }
+            o = g_d3d_dev ? g_d3d_dev : (g_d3d_dev = d3d_new(C_DEV, 0, 0, 0)); MEM32(A(6)) = o; break; }  /* CreateDevice */
         default: break;
     } else if (cls == C_DEV) switch (m) {
         case 4:  r = 0x40000000u; break;                              /* GetAvailableTextureMem */
@@ -776,8 +785,11 @@ static void d3d_trampoline(void) {
         MEM32(A(3)) = MEM32(th + 8) + A(1);
     }
 done:
-    { static unsigned vn; if (vn < 600 && !(cls == C_DEV && (m == 17 || m == 1 || m == 2))) { vn++;
-        L("[d3dv] c%u m%u from 0x%08X (%08X,%08X,%08X,%08X) -> %08X", cls, m, g_cur_func, A(1), A(2), A(3), A(4), r); } }
+    { static unsigned vc[D3D_NCLASS][D3D_NMETH], vtot;
+      if (cls < D3D_NCLASS && m < D3D_NMETH && !(cls == C_DEV && (m == 17 || m == 1 || m == 2)) && vtot < 3000) {
+        unsigned cap = (cls == C_DEV && (m == 28 || m == 29 || m == 23 || m == 36 || m == 38 || m == 40)) ? 40 : 6;
+        if (vc[cls][m]++ < cap) { vtot++;
+            L("[d3dv] c%u m%u from 0x%08X (%08X,%08X,%08X,%08X,%08X,%08X,%08X) -> %08X", cls, m, g_cur_func, A(1), A(2), A(3), A(4), A(5), A(6), A(7), r); } } }
     if (cls >= D3D_NCLASS || m >= D3D_NM[cls]) { L("[d3d] bad slot %u/%u", cls, m); }
     else if (!(g_d3d_seen & (1u << 31)) || 1) {
         static uint8_t seen[D3D_NCLASS][D3D_NMETH];
