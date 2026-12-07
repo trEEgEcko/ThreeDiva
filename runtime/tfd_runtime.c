@@ -148,7 +148,7 @@ static void imp_trampoline(void) {
     g_eax = r;
     g_esp += 4 + (imp_cdecl[idx] || imp_argc[idx] < 0 ? 0 : 4u * (unsigned)imp_argc[idx]);
 }
-#define STEAM_NIFACE   5
+#define STEAM_NIFACE   6
 #define STEAM_NMETH    96
 #define STEAM_VA_BASE  0x7F800000u
 static unsigned g_steam_idx;
@@ -217,7 +217,7 @@ recomp_func_t recomp_lookup_import(uint32_t va) {
  * SteamUser()/SteamUtils()/SteamApps()/SteamUserStats() return a guest object whose vtable
  * slots are fake VAs; calling one lands in steam_trampoline (thiscall: we pop the return
  * address + steam_argc args). Unknown methods are logged with the guest caller. */
-static const char *const steam_name[STEAM_NIFACE] = { "ISteamApps", "ISteamUserStats", "ISteamUtils", "ISteamUser", "IDirectInput8" };
+static const char *const steam_name[STEAM_NIFACE] = { "ISteamApps", "ISteamUserStats", "ISteamUtils", "ISteamUser", "IDirectInput8", "IDirectInputDevice8" };
 static uint32_t g_steam_obj[STEAM_NIFACE];
 static uint8_t  steam_argc[STEAM_NIFACE][STEAM_NMETH];   /* filled as methods are identified */
 static uint8_t  steam_seen[STEAM_NIFACE][STEAM_NMETH];
@@ -230,16 +230,23 @@ static void steam_trampoline(void) {
     g_eax = 0;
     if (i == 4) {                                   /* IDirectInput8A */
         if (m == 0) g_eax = 0x80004002u;            /* QueryInterface -> E_NOINTERFACE */
-        else if (m == 3) g_eax = 0x80004005u;       /* CreateDevice -> E_FAIL (no devices) */
+        else if (m == 3) { if (A(2)) MEM32(A(2)) = g_steam_obj[5]; g_eax = 0; }   /* CreateDevice -> fake device, DI_OK */
         else if (m == 7) g_eax = 0;                 /* Initialize */
     }
     if (i == 2 && m == 23) { static uint32_t lang; if (!lang) lang = gstr("english"); g_eax = lang; }   /* GetSteamUILanguage */
     g_esp += 4 + 4u * steam_argc[i][m];
 }
 static void steam_init_objects(void) {
-    /* IDirectInput8A: 0 QI(2) 1 AddRef(0) 2 Release(0) 3 CreateDevice(3) 4 EnumDevices(4) 5 GetDeviceStatus(1)
+    /* IDirectInput8A (stdcall COM: argc below includes `this`): 0 QI(2) 1 AddRef(0) 2 Release(0) 3 CreateDevice(3) 4 EnumDevices(4) 5 GetDeviceStatus(1)
      * 6 RunControlPanel(2) 7 Initialize(2) 8 FindDevice(3) 9 EnumDevicesBySemantics(5) 10 ConfigureDevices(4) */
-    { static const uint8_t di[11] = {2,0,0,3,4,1,2,2,3,5,4}; memcpy(steam_argc[4], di, sizeof di); }
+    { static const uint8_t di[11] = {3,1,1,4,5,2,3,3,4,6,5}; memcpy(steam_argc[4], di, sizeof di); }
+    /* IDirectInputDevice8A: 0 QI(2) 1 AddRef 2 Release 3 GetCapabilities(1) 4 EnumObjects(3) 5 GetProperty(2) 6 SetProperty(2)
+     * 7 Acquire 8 Unacquire 9 GetDeviceState(2) 10 GetDeviceData(4) 11 SetDataFormat(1) 12 SetEventNotification(1)
+     * 13 SetCooperativeLevel(2) 14 GetObjectInfo(3) 15 GetDeviceInfo(1) 16 RunControlPanel(2) 17 Initialize(3)
+     * 18 CreateEffect(4) 19 EnumEffects(3) 20 GetEffectInfo(2) 21 GetForceFeedbackState(1) 22 SendForceFeedbackCommand(1)
+     * 23 EnumCreatedEffectObjects(3) 24 Escape(1) 25 Poll 26 SendDeviceData(4) 27 EnumEffectsInFile(4)
+     * 28 WriteEffectToFile(4) 29 BuildActionMap(3) 30 SetActionMap(3) 31 GetImageInfo(1) */
+    { static const uint8_t dd[32] = {3,1,1,2,4,3,3,1,1,3,5,2,2,3,4,2,3,4,5,4,3,2,2,4,2,1,5,5,5,4,4,2}; memcpy(steam_argc[5], dd, sizeof dd); }
     for (unsigned i = 0; i < STEAM_NIFACE; i++) {
         uint32_t obj = galloc(8), vt = galloc(4 * STEAM_NMETH);
         MEM32(obj) = vt;
@@ -908,6 +915,14 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
     L("[crash] signal %d addr=%p guest_func=0x%08X", sig, si->si_addr, g_cur_func);
     L("  eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X",
       g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi);
+    L("  fault guest addr = 0x%08X", (uint32_t)((uintptr_t)si->si_addr - (uintptr_t)g_arena));
+    L("  stack:");
+    for (int k = 0; k < 12 && g_esp >= STACK_LO && g_esp < STACK_HI - 64; k++) L("    [esp+%02X] = %08X", k * 4, MEM32(g_esp + k * 4));
+    L("  code-looking stack words (likely return chain):");
+    for (uint32_t a = g_esp, n = 0; a >= STACK_LO && a < STACK_HI - 4 && a < g_esp + 0x800 && n < 16; a += 4) {
+        uint32_t v = MEM32(a);
+        if (v >= 0x002D1000u && v < 0x007A4000u) { L("    [esp+%03X] = %08X", a - g_esp, v); n++; }
+    }
     L("  last imports:");
     for (unsigned k = 0; k < 16 && k < g_ring_n; k++) {
         unsigned idx = g_ring[(g_ring_n - 1 - k) & 31];
