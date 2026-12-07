@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include "recomp_types.h"
 #include <sys/mman.h>
+#include <ucontext.h>
 #include <signal.h>
 #include <unistd.h>
 #include <time.h>
@@ -281,24 +282,182 @@ I(InterlockedIncrement)   { return ++MEM32(A(0)); }
 I(InterlockedDecrement)   { return --MEM32(A(0)); }
 I(InterlockedExchangeAdd) { uint32_t o = MEM32(A(0)); MEM32(A(0)) = o + A(1); return o; }
 I(InterlockedCompareExchange) { uint32_t o = MEM32(A(0)); if (o == A(2)) MEM32(A(0)) = A(1); return o; }
-I(GetTickCount)   { return (uint32_t)(now_ns() / 1000000ull); }
-I(timeGetTime)    { return (uint32_t)(now_ns() / 1000000ull); }
+static void ghint(void);
+I(GetTickCount)   { ghint(); return (uint32_t)(now_ns() / 1000000ull); }
+I(timeGetTime)    { ghint(); return (uint32_t)(now_ns() / 1000000ull); }
 I(QueryPerformanceFrequency) { put64(A(0), 1000000000ull); return 1; }
-I(QueryPerformanceCounter)   { put64(A(0), now_ns()); return 1; }
+I(QueryPerformanceCounter)   { put64(A(0), now_ns()); ghint(); return 1; }
 I(GetSystemTimeAsFileTime) {
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     put64(A(0), ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)ts.tv_nsec / 100u);
     return 0;
 }
-I(Sleep)   { usleep(A(0) * 1000u); return 0; }
-I(SleepEx) { usleep(A(0) * 1000u); return 0; }
-I(SwitchToThread) { return 0; }
+/* ---------- cooperative guest threads ----------
+ * The lifted code keeps the guest registers in globals, so threads are green threads: each one has its own
+ * host stack (ucontext), guest stack, TIB and TLS slots, and the guest register/FPU/SSE globals are swapped on
+ * every switch. Switches only happen at Sleep/Wait/SwitchToThread (+ a time-poll hint), never inside lifted code. */
+#define MAXT 16
+typedef struct {
+    int state;                         /* 0 free, 1 runnable, 2 finished, 3 suspended */
+    ucontext_t ctx; void *hstack;
+    uint32_t eax, ecx, edx, ebx, esp, ebp, esi, edi, cur_func, fs_base, mxcsr, start, param, exitcode, handle, tid;
+    int fp_top; uint16_t fpu_cw;
+    double st[8]; uint64_t mm[8]; uint8_t xmm[sizeof g_xmm];
+    uint32_t tls[256];
+    uint64_t wake;                     /* not runnable before this time (ns) */
+} gthread_t;
+static gthread_t g_thr[MAXT];
+static int g_cur_t, g_thr_init;
+static uint32_t g_hctr;
+
+typedef struct { uint32_t h; int type, manual, signaled, count; } gobj_t;   /* type 1 event, 2 semaphore */
+static gobj_t g_obj[128];
+static unsigned g_nobj;
+
+static void gthr_ensure(void) {
+    if (g_thr_init) return;
+    g_thr_init = 1; g_thr[0].state = 1; g_thr[0].tid = 0x1111;
+}
+static void gthr_save(gthread_t *t) {
+    t->eax = g_eax; t->ecx = g_ecx; t->edx = g_edx; t->ebx = g_ebx; t->esp = g_esp; t->ebp = g_ebp; t->esi = g_esi; t->edi = g_edi;
+    t->cur_func = g_cur_func; t->fs_base = g_fs_base; t->mxcsr = g_mxcsr; t->fp_top = g_fp_top; t->fpu_cw = g_fpu_cw;
+    memcpy(t->st, g_st, sizeof g_st); memcpy(t->mm, g_mm, sizeof g_mm); memcpy(t->xmm, g_xmm, sizeof g_xmm);
+    memcpy(t->tls, g_tls, sizeof g_tls);
+}
+static void gthr_load(gthread_t *t) {
+    g_eax = t->eax; g_ecx = t->ecx; g_edx = t->edx; g_ebx = t->ebx; g_esp = t->esp; g_ebp = t->ebp; g_esi = t->esi; g_edi = t->edi;
+    g_cur_func = t->cur_func; g_fs_base = t->fs_base; g_mxcsr = t->mxcsr; g_fp_top = t->fp_top; g_fpu_cw = t->fpu_cw;
+    memcpy(g_st, t->st, sizeof g_st); memcpy(g_mm, t->mm, sizeof g_mm); memcpy(g_xmm, t->xmm, sizeof g_xmm);
+    memcpy(g_tls, t->tls, sizeof g_tls);
+}
+/* run something else until this thread's wake time; returns when we are picked again */
+static void gsched(void) {
+    gthr_ensure();
+    for (;;) {
+        uint64_t now = now_ns(), best = ~0ull; int pick = -1;
+        for (int k = 1; k <= MAXT; k++) {
+            int i = (g_cur_t + k) % MAXT; gthread_t *t = &g_thr[i];
+            if (t->state != 1) continue;
+            if (t->wake <= now) { pick = i; break; }
+            if (t->wake < best) best = t->wake;
+        }
+        if (pick >= 0) {
+            if (pick != g_cur_t) {
+                gthread_t *from = &g_thr[g_cur_t], *to = &g_thr[pick];
+                gthr_save(from); gthr_load(to);
+                g_cur_t = pick;
+                swapcontext(&from->ctx, &to->ctx);
+            }
+            return;
+        }
+        if (best == ~0ull) return;
+        usleep((unsigned)((best - now) / 1000u) + 1u);
+    }
+}
+static void gsleep_ms(uint32_t ms) { gthr_ensure(); g_thr[g_cur_t].wake = now_ns() + (uint64_t)ms * 1000000ull; gsched(); }
+static void ghint(void) {
+    static unsigned n;
+    if (!g_thr_init || (++n & 63u)) return;
+    g_thr[g_cur_t].wake = 0; gsched();
+}
+static void gthr_entry(void) {
+    gthread_t *t = &g_thr[g_cur_t];
+    uint32_t start = t->start;
+    PUSH32(g_esp, t->param);
+    PUSH32(g_esp, RECOMP_RETADDR);
+    recomp_func_t f = recomp_lookup(start);
+    if (f) { g_cur_func = start; f(); } else L("[thread] start 0x%08X not in dispatch table", start);
+    t = &g_thr[g_cur_t];
+    t->exitcode = g_eax; t->state = 2;
+    L("[thread] tid %u finished, exit=%u", t->tid, t->exitcode);
+    for (;;) { gsched(); usleep(1000); }
+}
+I(CreateThreadG) {
+    gthr_ensure();
+    uint32_t start = A(2), param = A(3), flags = A(4), tidp = A(5);
+    int n = -1;
+    for (int i = 1; i < MAXT; i++) if (g_thr[i].state == 0) { n = i; break; }
+    if (n < 0) { g_last_error = 8; return 0; }
+    gthread_t *t = &g_thr[n];
+    memset(t, 0, sizeof *t);
+    t->start = start; t->param = param; t->tid = 0x2000u + (uint32_t)n; t->handle = 0x900u + (++g_hctr) * 4u;
+    uint32_t stk = galloc(0x100000u), tib = galloc(0x1000u), tls = galloc(0x1000u);
+    gzero(tib, 0x1000); gzero(tls, 0x1000);
+    memcpy(HP(tib), HP(TIB_VA), 0x1000);
+    MEM32(tib + 0x00) = 0xFFFFFFFFu; MEM32(tib + 0x04) = stk + 0x100000u; MEM32(tib + 0x08) = stk;
+    MEM32(tib + 0x18) = tib; MEM32(tib + 0x24) = t->tid; MEM32(tib + 0x2C) = tls;
+    t->fs_base = tib; t->esp = stk + 0x100000u - 0x100u; t->mxcsr = 0x1F80; t->fpu_cw = 0x037F;
+    t->hstack = mmap(NULL, 16u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    getcontext(&t->ctx);
+    t->ctx.uc_stack.ss_sp = t->hstack; t->ctx.uc_stack.ss_size = 16u << 20; t->ctx.uc_link = NULL;
+    makecontext(&t->ctx, gthr_entry, 0);
+    t->state = (flags & 4u) ? 3 : 1;
+    if (tidp) MEM32(tidp) = t->tid;
+    L("[thread] CreateThread start=0x%08X param=0x%08X flags=%u -> tid %u%s", start, param, flags, t->tid, (flags & 4u) ? " (suspended)" : "");
+    return t->handle;
+}
+static gthread_t *gthr_by_handle(uint32_t h) { for (int i = 1; i < MAXT; i++) if (g_thr[i].state && g_thr[i].handle == h) return &g_thr[i]; return NULL; }
+static gobj_t *gobj_by_handle(uint32_t h) { for (unsigned i = 0; i < g_nobj; i++) if (g_obj[i].h == h) return &g_obj[i]; return NULL; }
+I(ResumeThreadG) { gthread_t *t = gthr_by_handle(A(0)); if (t && t->state == 3) { t->state = 1; return 1; } return 0; }
+I(GetExitCodeThreadG) { gthread_t *t = gthr_by_handle(A(0)); if (A(1)) MEM32(A(1)) = (t && t->state != 2) ? 259u : (t ? t->exitcode : 0); return 1; }
+static uint32_t gnew_obj(int type, int manual, int signaled, int count) {
+    if (g_nobj >= 128) return 0x900u + (++g_hctr) * 4u;
+    gobj_t *o = &g_obj[g_nobj++];
+    o->h = 0x900u + (++g_hctr) * 4u; o->type = type; o->manual = manual; o->signaled = signaled; o->count = count;
+    return o->h;
+}
+I(CreateEventG) { g_last_error = 0; return gnew_obj(1, (int)A(1), A(2) != 0, 0); }
+I(CreateSemG)   { g_last_error = 0; return gnew_obj(2, 0, 0, (int)A(1)); }
+I(SetEventG)    { gobj_t *o = gobj_by_handle(A(0)); if (o) o->signaled = 1; return 1; }
+I(ResetEventG)  { gobj_t *o = gobj_by_handle(A(0)); if (o) o->signaled = 0; return 1; }
+I(RelSemG)      { gobj_t *o = gobj_by_handle(A(0)); if (o) { if (A(2)) MEM32(A(2)) = (uint32_t)o->count; o->count += (int)A(1); } return 1; }
+/* returns 1 if handle h is signalled (and consumes it) */
+static int gobj_try(uint32_t h) {
+    gobj_t *o = gobj_by_handle(h);
+    if (o) {
+        if (o->type == 1) { if (!o->signaled) return 0; if (!o->manual) o->signaled = 0; return 1; }
+        if (o->count > 0) { o->count--; return 1; }
+        return 0;
+    }
+    gthread_t *t = gthr_by_handle(h);
+    if (t) return t->state == 2;
+    return 1;                           /* mutexes and unknown handles: always acquired */
+}
+I(WaitSingleG) {
+    uint32_t h = A(0), ms = A(1); uint64_t t0 = now_ns();
+    gthr_ensure();
+    for (;;) {
+        if (gobj_try(h)) return 0;
+        if (ms != 0xFFFFFFFFu && now_ns() - t0 >= (uint64_t)ms * 1000000ull) return 258;
+        gsleep_ms(1);
+    }
+}
+I(WaitMultiG) {
+    uint32_t n = A(0), hp = A(1), all = A(2), ms = A(3); uint64_t t0 = now_ns();
+    gthr_ensure();
+    if (n == 0 || n > 64) return 0xFFFFFFFFu;
+    for (;;) {
+        if (!all) { for (uint32_t i = 0; i < n; i++) if (gobj_try(MEM32(hp + 4 * i))) return i; }
+        else {
+            uint32_t i = 0;
+            for (; i < n; i++) { gobj_t *o = gobj_by_handle(MEM32(hp + 4 * i)); gthread_t *t = gthr_by_handle(MEM32(hp + 4 * i));
+                if (o ? !(o->type == 1 ? o->signaled : o->count > 0) : (t ? t->state != 2 : 0)) break; }
+            if (i == n) { for (i = 0; i < n; i++) gobj_try(MEM32(hp + 4 * i)); return 0; }
+        }
+        if (ms != 0xFFFFFFFFu && now_ns() - t0 >= (uint64_t)ms * 1000000ull) return 258;
+        gsleep_ms(1);
+    }
+}
+I(Sleep)   { gsleep_ms(A(0)); return 0; }
+I(SleepEx) { gsleep_ms(A(0)); return 0; }
+I(SwitchToThread) { gthr_ensure(); g_thr[g_cur_t].wake = 0; gsched(); return 0; }
+I(FindFirstFileFail) { g_last_error = 2; return 0xFFFFFFFFu; }
 I(timeBeginPeriod) { return 0; }
 I(timeEndPeriod)   { return 0; }
 
 I(GetLastError) { return g_last_error; }
 I(SetLastError) { g_last_error = A(0); return 0; }
-I(GetCurrentThreadId)  { return 0x1111; }
+I(GetCurrentThreadId)  { return MEM32(g_fs_base + 0x24); }
 I(GetCurrentProcessId) { return 0x2222; }
 I(GetCurrentProcess)   { return 0xFFFFFFFFu; }
 I(GetCurrentThread)    { return 0xFFFFFFFEu; }
@@ -312,7 +471,10 @@ I(RaiseException) { L("[fatal] RaiseException code=0x%08X from 0x%08X", A(0), g_
 I(RtlUnwind)      { L("[warn] RtlUnwind from 0x%08X", g_cur_func); return 0; }
 I(ExitProcess)    { L("[exit] ExitProcess(%u) from 0x%08X", A(0), g_cur_func); _exit((int)A(0) & 0xFF); return 0; }
 I(TerminateProcess) { L("[exit] TerminateProcess(%u)", A(1)); _exit((int)A(1) & 0xFF); return 0; }
-I(ExitThread)     { L("[exit] ExitThread(%u)", A(0)); _exit(0); return 0; }
+I(ExitThread)     {
+    if (g_thr_init && g_cur_t != 0) { gthread_t *t = &g_thr[g_cur_t]; t->exitcode = A(0); t->state = 2; L("[thread] tid %u ExitThread(%u)", t->tid, A(0)); for (;;) { gsched(); usleep(1000); } }
+    L("[exit] ExitThread(%u)", A(0)); _exit(0); return 0;
+}
 
 /* critical sections: single threaded bring-up, no-ops */
 I(InitializeCriticalSection) { return 0; }
@@ -667,6 +829,15 @@ typedef struct { const char *key; int argc; int cdecl_; impl_t fn; } hent;
 #define Z(n, c)  { #n, c, 0, NULL }
 #define ZC(n, c) { #n, c, 1, NULL }
 static const hent HT[] = {
+    /* threads / sync / file enumeration overrides (first match wins) */
+    { "CreateThread", 6, 0, i_CreateThreadG }, { "ResumeThread", 1, 0, i_ResumeThreadG },
+    { "GetExitCodeThread", 2, 0, i_GetExitCodeThreadG },
+    { "CreateEventA", 4, 0, i_CreateEventG }, { "CreateEventW", 4, 0, i_CreateEventG },
+    { "SetEvent", 1, 0, i_SetEventG }, { "ResetEvent", 1, 0, i_ResetEventG },
+    { "CreateSemaphoreA", 4, 0, i_CreateSemG }, { "ReleaseSemaphore", 3, 0, i_RelSemG },
+    { "WaitForSingleObject", 2, 0, i_WaitSingleG }, { "WaitForMultipleObjectsEx", 5, 0, i_WaitMultiG },
+    { "FindFirstFileA", 2, 0, i_FindFirstFileFail }, { "FindNextFileA", 2, 0, i_Nop0 },
+    { "FindClose", 1, 0, i_Ret1 }, { "SetCurrentDirectoryA", 1, 0, i_Ret1 },
     /* implemented */
     S(InterlockedIncrement,1), S(InterlockedDecrement,1), S(InterlockedExchangeAdd,2),
     S(InterlockedCompareExchange,3), S(GetTickCount,0), S(timeGetTime,0),
