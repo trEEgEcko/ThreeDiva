@@ -11,7 +11,7 @@ on:
         default: "-O0"
       focus:
         description: "Guest function addresses (hex, space separated) to disassemble into the bundle (out/focus.txt)"
-        default: "48A040 4861A0 7675E0 767680 7698F0 71B690 76EC20 794700"
+        default: "4715F0 470EC0 4712D0 4717B5 470EA0 472CC0 4739A0 448290 357D70 701EF0"
       words:
         description: "Addresses (hex) whose next 8 dwords are dumped (jump tables, globals) into out/focus.txt"
         default: "9340F8 934158 934064 9340D0 9340B4 9340A4"
@@ -322,4 +322,4 @@ jobs:
         with:
           name: cache-data
           path: bundle.enc
-          retention-days: 2
+          retention-days: 1
