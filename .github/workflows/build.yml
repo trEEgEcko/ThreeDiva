@@ -11,13 +11,13 @@ on:
         default: "-O1"
       focus:
         description: "Guest function addresses (hex, space separated) to disassemble into the bundle (out/focus.txt)"
-        default: "782C54 782890 7819A0 7BA59D 7B9DCE 7BA8DA 7BA6A4 78BAB0 78BFD0"
+        default: "784EE0 8DAAD0 8D6A10 7A1438"
       words:
         description: "Addresses (hex) whose next 8 dwords are dumped (jump tables, globals) into out/focus.txt"
         default: "9340F8 934158 934064 9340D0 9340B4 9340A4"
       callers:
         description: "Function addresses (hex): list every call site and every pointer reference to them"
-        default: "782C54 934158 934064 9340D0 9340B4 9340A4 9340F8"
+        default: "784EE0 8DAAD0 8D6A10"
       include_obj:
         description: "Put obj/*.o in the encrypted bundle (true = big upload, only for disassembly)"
         default: "false"
