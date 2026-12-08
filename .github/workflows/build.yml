@@ -9,6 +9,9 @@ on:
       opt:
         description: "Optimization flag"
         default: "-O1"
+      focus:
+        description: "Guest function addresses (hex, space separated) to disassemble into the bundle (out/focus.txt)"
+        default: "782090 7821B0 7822B0 781F20 7B9687 7460C0 7A24E0 8F6470 8F60CF 75D8B0 7A0BE0 915708 782000 782210 782360 782470 782550 7823D0"
       include_obj:
         description: "Put obj/*.o in the encrypted bundle (true = big upload, only for disassembly)"
         default: "false"
@@ -108,6 +111,39 @@ jobs:
             awk '{c[$1]++} END{for(k in c) print c[k], k}' unimplemented.txt | sort -rn
           } > summary.txt
           echo "unimplemented total: $(wc -l < unimplemented.txt)"
+
+      # Native x86 disassembly of the functions listed in the "focus" input; goes only into the encrypted bundle.
+      - name: Focus disassembly
+        if: always()
+        env:
+          FOCUS: ${{ inputs.focus }}
+        run: |
+          set +x
+          python - <<'PY' || echo "focus disassembly failed"
+          import json, os
+          from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+          pe = json.load(open('out/pe.json')); fn = json.load(open('out/functions.json'))
+          base = pe['image_base']; data = open('input/in.bin', 'rb').read()
+          size = {x['address_int']: x['size'] for x in fn}
+          def off(va):
+              rva = va - base
+              for s in pe['sections']:
+                  if s['virtual_address'] <= rva < s['virtual_address'] + max(s['virtual_size'], s['raw_size']):
+                      return s['raw_offset'] + rva - s['virtual_address']
+              return None
+          md = Cs(CS_ARCH_X86, CS_MODE_32)
+          out = open('out/focus.txt', 'w')
+          for a in os.environ.get('FOCUS', '').split():
+              va = int(a, 16); n = size.get(va, 0x200); o = off(va)
+              out.write('\n===== sub_%08X size=%d =====\n' % (va, n))
+              if o is None:
+                  out.write('(not mapped)\n'); continue
+              for i in md.disasm(data[o:o + n + 16], va):
+                  if i.address >= va + n: break
+                  out.write('%08X  %s %s\n' % (i.address, i.mnemonic, i.op_str))
+          out.close()
+          PY
+          ls -l out/focus.txt 2>/dev/null || true
 
       - name: Compile
         run: |
@@ -228,7 +264,7 @@ jobs:
           set +x
           rm -f obj/*.err
           OBJ=""; [ "${{ inputs.include_obj }}" = "true" ] && OBJ="obj"
-          tar -czf bundle.tar.gz $OBJ out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/run.log out/libtfd.so 2>/dev/null || true
+          tar -czf bundle.tar.gz $OBJ out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/run.log out/focus.txt out/libtfd.so 2>/dev/null || true
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in bundle.tar.gz -out bundle.enc -pass env:ENC_PASS
           rm -f bundle.tar.gz
           ls -lh bundle.enc | awk '{print "bundle size:", $5}'
