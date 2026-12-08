@@ -11,7 +11,7 @@ on:
         default: "-O0"
       focus:
         description: "Guest function addresses (hex, space separated) to disassemble into the bundle (out/focus.txt)"
-        default: "84D1E0 78B0E0 789E20 78A4B0 789B70 78C690 78AAC0 78CAE0 78CDA0 8D4E70 784F90 785490"
+        default: "86DEA0 86DF20 86E140 84FC20 84FD60 78A290 789E20 78B0E0"
       words:
         description: "Addresses (hex) whose next 8 dwords are dumped (jump tables, globals) into out/focus.txt"
         default: "9340F8 934158 934064 9340D0 9340B4 9340A4"
