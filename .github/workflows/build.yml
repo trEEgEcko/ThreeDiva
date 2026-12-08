@@ -11,7 +11,13 @@ on:
         default: "-O1"
       focus:
         description: "Guest function addresses (hex, space separated) to disassemble into the bundle (out/focus.txt)"
-        default: "782090 7821B0 7822B0 781F20 7B9687 7460C0 7A24E0 8F6470 8F60CF 75D8B0 7A0BE0 915708 782000 782210 782360 782470 782550 7823D0"
+        default: "781DD0 781E40 782150 7824F0 782000 782210 782360 782470 7B9687 8F559D 7A5A8D 7A2BFE 7A0B88"
+      words:
+        description: "Addresses (hex) whose next 8 dwords are dumped (jump tables, globals) into out/focus.txt"
+        default: "7821E8 782348 7823C0 7823E8 781F68 E3C6E4 E3C6DC E3C6D8 E3C6E0 E3FEEC E3FEE8"
+      callers:
+        description: "Function addresses (hex): list every call site and every pointer reference to them"
+        default: "782090 7821B0 781E40 781DD0 7B9687 7A0BE0"
       include_obj:
         description: "Put obj/*.o in the encrypted bundle (true = big upload, only for disassembly)"
         default: "false"
@@ -117,10 +123,12 @@ jobs:
         if: always()
         env:
           FOCUS: ${{ inputs.focus }}
+          WORDS: ${{ inputs.words }}
+          CALLERS: ${{ inputs.callers }}
         run: |
           set +x
           python - <<'PY' || echo "focus disassembly failed"
-          import json, os
+          import json, os, struct, bisect
           from capstone import Cs, CS_ARCH_X86, CS_MODE_32
           pe = json.load(open('out/pe.json')); fn = json.load(open('out/functions.json'))
           base = pe['image_base']; data = open('input/in.bin', 'rb').read()
@@ -141,6 +149,43 @@ jobs:
               for i in md.disasm(data[o:o + n + 16], va):
                   if i.address >= va + n: break
                   out.write('%08X  %s %s\n' % (i.address, i.mnemonic, i.op_str))
+          fns = sorted((x['address_int'], x['name']) for x in fn)
+          starts = [a for a, _ in fns]
+          def fname(va):
+              i = bisect.bisect_right(starts, va) - 1
+              return '%s+0x%X' % (fns[i][1], va - fns[i][0]) if i >= 0 else '?'
+          def va_of(o):
+              for s in pe['sections']:
+                  if s['raw_offset'] <= o < s['raw_offset'] + s['raw_size']:
+                      return base + s['virtual_address'] + o - s['raw_offset']
+              return None
+          out.write('\n\n##### WORDS (8 dwords each) #####\n')
+          for a in os.environ.get('WORDS', '').split():
+              va = int(a, 16); o = off(va)
+              if o is None: out.write('%08X: (not mapped)\n' % va); continue
+              ws = struct.unpack('<8I', data[o:o + 32].ljust(32, b'\0'))
+              out.write('%08X: %s\n' % (va, ' '.join('%08X' % w for w in ws)))
+          out.write('\n##### CALLERS / REFERENCES #####\n')
+          text = [s for s in pe['sections'] if s['name'] == '.text'][0]
+          t0 = text['raw_offset']; tb = base + text['virtual_address']
+          tdata = data[t0:t0 + text['raw_size']]
+          for a in os.environ.get('CALLERS', '').split():
+              tgt = int(a, 16)
+              out.write('--- %08X (%s)\n' % (tgt, fname(tgt)))
+              for opc, nm in ((0xE8, 'call'), (0xE9, 'jmp')):
+                  pos = tdata.find(bytes([opc]))
+                  while pos != -1:
+                      if pos + 5 <= len(tdata):
+                          rel = struct.unpack('<i', tdata[pos + 1:pos + 5])[0]
+                          if tb + pos + 5 + rel == tgt:
+                              out.write('  %s at %08X  in %s\n' % (nm, tb + pos, fname(tb + pos)))
+                      pos = tdata.find(bytes([opc]), pos + 1)
+              pat = struct.pack('<I', tgt); pos = data.find(pat)
+              while pos != -1:
+                  v = va_of(pos)
+                  if v is not None:
+                      out.write('  ptr/imm at %08X (%s)\n' % (v, fname(v) if tb <= v < tb + text['raw_size'] else 'data'))
+                  pos = data.find(pat, pos + 1)
           out.close()
           PY
           ls -l out/focus.txt 2>/dev/null || true
