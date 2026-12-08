@@ -138,6 +138,9 @@ static int      imp_cdecl[MAXI];
 static uint8_t  imp_seen[MAXI];
 static unsigned g_cur_idx;
 static unsigned g_ring[32], g_ring_n;
+static int g_cur_t;
+static unsigned g_timp_n[16];
+static uint16_t g_timp_last[16][6];
 static uint32_t g_last_error;
 static uint32_t g_tls[256], g_tls_next = 1;
 
@@ -145,6 +148,7 @@ static void imp_trampoline(void) {
     unsigned idx = g_cur_idx;
     const tfd_imp_desc *d = &tfd_imp_table[idx];
     g_ring[g_ring_n++ & 31] = idx;
+    { unsigned c = (unsigned)g_cur_t & 15u; g_timp_last[c][g_timp_n[c]++ % 6u] = (uint16_t)idx; }
     uint32_t r = 0;
     if (imp_impl[idx]) {
         if (!imp_seen[idx]) { imp_seen[idx] = 1; L("[imp] %s!%s", d->dll, d->name); }
@@ -477,13 +481,16 @@ static void on_watch(int sig) {
         off += snprintf(buf + off, sizeof buf - off, "chain:");
         for (uint32_t a = sp; a < sp + 0x600 && n < 8 && off < 220; a += 4) { uint32_t v = MEM32(a); if (v >= 0x002D1000u && v < 0x00A00000u) { off += snprintf(buf + off, sizeof buf - off, " %X", v); n++; } }
         L("[watch]   thr%d %s", i, buf);
+        { char ib[300]; int io = snprintf(ib, sizeof ib, "imports=%u last:", g_timp_n[i]);
+          for (unsigned k = 0; k < 6 && k < g_timp_n[i]; k++) { unsigned idx = g_timp_last[i][(g_timp_n[i] - 1 - k) % 6u]; io += snprintf(ib + io, sizeof ib - io, " %s", tfd_imp_table[idx].name); }
+          L("[watch]   thr%d %s", i, ib); }
     }
     for (unsigned k = 0; k < 8 && k < g_ring_n; k++) { unsigned idx = g_ring[(g_ring_n - 1 - k) & 31]; L("[watch]   last import[%u] %s!%s", k, tfd_imp_table[idx].dll, tfd_imp_table[idx].name); }
 }
 static void thread_icall_log(uint32_t va) {
     if (!g_thr_init || g_cur_t == 0) return;
     gthread_t *t = &g_thr[g_cur_t];
-    if (t->nlook < 6) { t->nlook++; L("[thread] tid %u icall #%u -> 0x%08X", t->tid, t->nlook, va); }
+    if (va < 0x7F000000u && t->nlook < 8) { t->nlook++; L("[thread] tid %u icall #%u -> 0x%08X", t->tid, t->nlook, va); }
 }
 static void ghint_lookup(void) {
     static unsigned n;
