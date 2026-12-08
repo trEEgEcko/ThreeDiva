@@ -96,13 +96,13 @@ static void build_sorted(void) {
     qsort(g_sorted, recomp_dispatch_count, sizeof(*g_sorted), cmp_entry);
 }
 static int g_cur_t;
-static void *g_fring[16][512]; static unsigned g_fring_n[16];
+static void *g_fring[16][2048]; static unsigned g_fring_n[16];
 static uint16_t g_iring[512]; static uint8_t g_iring_t[512]; static unsigned g_iring_n;
 static void dump_fring(int t, unsigned cnt) {
-    unsigned n = g_fring_n[t & 15]; if (cnt > 512) cnt = 512; if (cnt > n) cnt = n;
+    unsigned n = g_fring_n[t & 15]; if (cnt > 2048) cnt = 2048; if (cnt > n) cnt = n;
     L("[fring] t%d last %u guest function entries (oldest -> newest):", t, cnt);
     for (unsigned k = cnt; k > 0; k--) {
-        void *fn = g_fring[t & 15][(n - k) & 511]; uint32_t va = 0;
+        void *fn = g_fring[t & 15][(n - k) & 2047]; uint32_t va = 0;
         for (uint32_t i = 0; i < recomp_dispatch_count; i++) if ((void *)recomp_dispatch_table[i].func == fn) { va = recomp_dispatch_table[i].address; break; }
         L("[fring]   0x%08X", va);
     }
@@ -512,7 +512,7 @@ static void thread_icall_log(uint32_t va) {
 void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, void *caller) {
     static unsigned n;
     (void)caller;
-    g_fring[g_cur_t & 15][g_fring_n[g_cur_t & 15]++ & 511] = fn;
+    g_fring[g_cur_t & 15][g_fring_n[g_cur_t & 15]++ & 2047] = fn;
     if (!g_thr_init || (++n & 1023u)) return;
     g_thr[g_cur_t].wake = 0; gsched();
 }
@@ -558,7 +558,7 @@ I(ExitProcess)    {
     { unsigned n = 0; char b[300]; int o = snprintf(b, sizeof b, "[exit] return chain:");
       for (uint32_t a = g_esp; a < g_esp + 0x800 && n < 14 && o < 270; a += 4) { uint32_t v = MEM32(a); if (v >= 0x002D1000u && v < 0x00930000u) { o += snprintf(b + o, sizeof b - o, " %X", v); n++; } }
       L("%s", b); }
-    dump_fring(0, 200);
+    dump_fring(0, 60);
     { unsigned c = g_iring_n < 300 ? g_iring_n : 300; L("[itrace] last %u imports (oldest -> newest):", c);
       for (unsigned k = c; k > 0; k--) { unsigned q = (g_iring_n - k) & 511; L("[itrace] t%d %s!%s", g_iring_t[q], tfd_imp_table[g_iring[q]].dll, tfd_imp_table[g_iring[q]].name); } }
     _exit((int)A(0) & 0xFF); return 0;
@@ -881,7 +881,8 @@ done:
     if (cls >= D3D_NCLASS || m >= D3D_NM[cls]) { L("[d3d] bad slot %u/%u", cls, m); }
     else if (!(g_d3d_seen & (1u << 31)) || 1) {
         static uint8_t seen[D3D_NCLASS][D3D_NMETH];
-        if (!seen[cls][m]) { seen[cls][m] = 1; L("[d3d] class %u vfn[%u] from 0x%08X", cls, m, g_cur_func); }
+        if (!seen[cls][m]) { seen[cls][m] = 1; L("[d3d] class %u vfn[%u] from 0x%08X", cls, m, g_cur_func);
+            { static int snap; if (cls == 1 && m == 2 && g_cur_func == 0x00777C40 && !snap) { snap = 1; L("[shutdown-start] device Release"); dump_fring(g_cur_t, 1500); } } }
     }
     g_eax = r;
     g_esp += 4 + 4u * ((cls < D3D_NCLASS && m < D3D_NM[cls] ? D3D_ARGC[cls][m] : 0u) + 1u);
