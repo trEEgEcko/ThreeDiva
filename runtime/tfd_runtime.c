@@ -521,6 +521,11 @@ void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, 
       { static void *cl_fn; static int cl_res, cl_done;
         if (!cl_res) { cl_res = 1; for (uint32_t i = 0; i < recomp_dispatch_count; i++) if (recomp_dispatch_table[i].address == 0x004715F0) { cl_fn = (void *)recomp_dispatch_table[i].func; break; } }
         if (cl_fn && fn == cl_fn && !cl_done) { cl_done = 1; L("[cleanup-entry] 0x4715F0 entered on t%d", g_cur_t); dump_fring(g_cur_t, 700); } }
+      { static const uint32_t stepva[] = {0x5896C0,0x783650,0x6A1D00,0x75FB50,0x6A1DA0,0x760C80,0x788920,0x7889D0,0x589DD0,0x589420,0x46F940,0x75DA60,0x7891C0,0x7609B0,0x58AD30,0x75D300,0x701E30,0x487DF0,0x784E50,0x77EC30,0x66DFE0,0x483DB0,0x75C950,0x741150,0x561AA0,0x472BB0,0x4449F0,0x75CCE0,0x7832B0,0x4481A0,0x68E690,0x5312C0,0x470EC0};
+        enum { NSTEP = sizeof(stepva) / sizeof(stepva[0]) };
+        static void *stepfn[NSTEP]; static int step_res;
+        if (!step_res) { step_res = 1; for (uint32_t i = 0; i < recomp_dispatch_count; i++) for (int k = 0; k < NSTEP; k++) if (recomp_dispatch_table[i].address == stepva[k]) stepfn[k] = (void *)recomp_dispatch_table[i].func; }
+        for (int k = 0; k < NSTEP; k++) if (stepfn[k] && fn == stepfn[k]) { L("[step] t%d enter 0x%08X", g_cur_t, stepva[k]); break; } }
       if (exit_fn && fn == exit_fn && !exit_done) { exit_done = 1;
         L("[exit-entry] exit() entered on t%d; stack: %08X %08X %08X %08X %08X %08X %08X %08X", g_cur_t, MEM32(g_esp), MEM32(g_esp+4), MEM32(g_esp+8), MEM32(g_esp+12), MEM32(g_esp+16), MEM32(g_esp+20), MEM32(g_esp+24), MEM32(g_esp+28));
         L("[exit-entry] cur_func=0x%08X ebp=0x%08X [ebp]=%08X [ebp+4]=%08X", g_cur_func, g_ebp, MEM32(g_ebp), MEM32(g_ebp+4));
