@@ -110,8 +110,10 @@ static void null_call(void) {
     g_esp += 4; g_eax = 0;
 }
 static void ghint_lookup(void);
+static void thread_icall_log(uint32_t va);
 recomp_func_t recomp_lookup(uint32_t va) {
     if (va == 0) return null_call;
+    thread_icall_log(va);
     ghint_lookup();
     int lo = 0, hi = (int)recomp_dispatch_count - 1;
     while (lo <= hi) {
@@ -313,6 +315,7 @@ typedef struct {
     double st[8]; uint64_t mm[8]; uint8_t xmm[sizeof g_xmm];
     uint32_t tls[256];
     uint64_t wake;                     /* not runnable before this time (ns) */
+    unsigned nlook;
     uint32_t wait_h; int wait_kind;    /* what it is blocked on (watchdog info): 1 wait, 2 sleep */
 } gthread_t;
 static uint64_t g_nread, g_bread, g_npresent, g_ndraw, g_nbegin, g_nclear;
@@ -476,6 +479,11 @@ static void on_watch(int sig) {
         L("[watch]   thr%d %s", i, buf);
     }
     for (unsigned k = 0; k < 8 && k < g_ring_n; k++) { unsigned idx = g_ring[(g_ring_n - 1 - k) & 31]; L("[watch]   last import[%u] %s!%s", k, tfd_imp_table[idx].dll, tfd_imp_table[idx].name); }
+}
+static void thread_icall_log(uint32_t va) {
+    if (!g_thr_init || g_cur_t == 0) return;
+    gthread_t *t = &g_thr[g_cur_t];
+    if (t->nlook < 6) { t->nlook++; L("[thread] tid %u icall #%u -> 0x%08X", t->tid, t->nlook, va); }
 }
 static void ghint_lookup(void) {
     static unsigned n;
