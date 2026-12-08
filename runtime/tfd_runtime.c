@@ -525,7 +525,16 @@ I(DecodePointer)       { return A(0); }
 I(IsProcessorFeaturePresent) { return 0; }    /* no SSE/SSE2 paths: the lift has partial SSE */
 I(SetUnhandledExceptionFilter) { return 0; }
 I(UnhandledExceptionFilter)    { return 1; }
-I(RaiseException) { L("[fatal] RaiseException code=0x%08X from 0x%08X", A(0), g_cur_func); _exit(98); return 0; }
+I(RaiseException) {
+    uint32_t code = A(0), nargs = A(2), pa = A(3);
+    if (code == 0x406D1388u) {                       /* MS_VC_EXCEPTION: SetThreadName(); a debugger would eat it, otherwise __except swallows it */
+        char nm[64]; unsigned i = 0; uint32_t np = (pa && nargs >= 2) ? MEM32(pa + 4) : 0;
+        if (np) for (; i < 63 && *(char *)HP(np + i); i++) nm[i] = *(char *)HP(np + i);
+        nm[i] = 0; L("[thread-name] tid %u '%s'", MEM32(g_fs_base + 0x24), nm);
+        return 0;
+    }
+    L("[fatal] RaiseException code=0x%08X flags=0x%X nargs=%u from 0x%08X", code, A(1), nargs, g_cur_func); _exit(98); return 0;
+}
 I(RtlUnwind)      { L("[warn] RtlUnwind from 0x%08X", g_cur_func); return 0; }
 I(ExitProcess)    { L("[exit] ExitProcess(%u) from 0x%08X", A(0), g_cur_func); _exit((int)A(0) & 0xFF); return 0; }
 I(TerminateProcess) { L("[exit] TerminateProcess(%u)", A(1)); _exit((int)A(1) & 0xFF); return 0; }
