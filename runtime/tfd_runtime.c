@@ -139,6 +139,7 @@ static uint8_t  imp_seen[MAXI];
 static unsigned g_cur_idx;
 static unsigned g_ring[32], g_ring_n;
 static int g_cur_t;
+static int g_trace_n;                       /* >0: log every import call (set after the Wwise IO thread is named) */
 static unsigned g_timp_n[16];
 static uint16_t g_timp_last[16][6];
 static uint32_t g_last_error;
@@ -148,6 +149,7 @@ static void imp_trampoline(void) {
     unsigned idx = g_cur_idx;
     const tfd_imp_desc *d = &tfd_imp_table[idx];
     g_ring[g_ring_n++ & 31] = idx;
+    if (g_trace_n > 0) { g_trace_n--; L("[trace] t%d %s!%s", g_cur_t, tfd_imp_table[idx].dll, tfd_imp_table[idx].name); }
     { unsigned c = (unsigned)g_cur_t & 15u; g_timp_last[c][g_timp_n[c]++ % 6u] = (uint16_t)idx; }
     uint32_t r = 0;
     if (imp_impl[idx]) {
@@ -531,12 +533,19 @@ I(RaiseException) {
         char nm[64]; unsigned i = 0; uint32_t np = (pa && nargs >= 2) ? MEM32(pa + 4) : 0;
         if (np) for (; i < 63 && *(char *)HP(np + i); i++) nm[i] = *(char *)HP(np + i);
         nm[i] = 0; L("[thread-name] tid %u '%s'", MEM32(g_fs_base + 0x24), nm);
+        if (!strcmp(nm, "AK::IOThread")) g_trace_n = 600;
         return 0;
     }
     L("[fatal] RaiseException code=0x%08X flags=0x%X nargs=%u from 0x%08X", code, A(1), nargs, g_cur_func); _exit(98); return 0;
 }
 I(RtlUnwind)      { L("[warn] RtlUnwind from 0x%08X", g_cur_func); return 0; }
-I(ExitProcess)    { L("[exit] ExitProcess(%u) from 0x%08X", A(0), g_cur_func); _exit((int)A(0) & 0xFF); return 0; }
+I(ExitProcess)    {
+    L("[exit] ExitProcess(%u) from 0x%08X thread %d", A(0), g_cur_func, g_cur_t);
+    { unsigned n = 0; char b[300]; int o = snprintf(b, sizeof b, "[exit] return chain:");
+      for (uint32_t a = g_esp; a < g_esp + 0x800 && n < 14 && o < 270; a += 4) { uint32_t v = MEM32(a); if (v >= 0x002D1000u && v < 0x00930000u) { o += snprintf(b + o, sizeof b - o, " %X", v); n++; } }
+      L("%s", b); }
+    _exit((int)A(0) & 0xFF); return 0;
+}
 I(TerminateProcess) { L("[exit] TerminateProcess(%u)", A(1)); _exit((int)A(1) & 0xFF); return 0; }
 I(ExitThread)     {
     if (g_thr_init && g_cur_t != 0) { gthread_t *t = &g_thr[g_cur_t]; t->exitcode = A(0); t->state = 2; L("[thread] tid %u ExitThread(%u)", t->tid, A(0)); for (;;) { gsched(); usleep(1000); } }
