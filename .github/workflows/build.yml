@@ -5,13 +5,13 @@ on:
     inputs:
       target:
         description: "android (NDK arm64) or x86 (gcc)"
-        default: "android"
+        default: "x86"
       opt:
         description: "Optimization flag"
-        default: "-O1"
+        default: "-O0"
       focus:
         description: "Guest function addresses (hex, space separated) to disassemble into the bundle (out/focus.txt)"
-        default: "767270 7708A0 770250 769330 7724B0 772570 774BA0 7655E0 777AD0 775D40 769BA0 770700 7707B0 773A20 770B10 770BA0 7692B0 765C60 766CD0"
+        default: "48A040 4861A0 7675E0 767680 7698F0 71B690 76EC20 794700"
       words:
         description: "Addresses (hex) whose next 8 dwords are dumped (jump tables, globals) into out/focus.txt"
         default: "9340F8 934158 934064 9340D0 9340B4 9340A4"
