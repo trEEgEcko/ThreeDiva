@@ -518,6 +518,9 @@ void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, 
       if (!dup) g_fring[ft][g_fring_n[ft]++ & 2047] = fn; }
     { static void *exit_fn; static int exit_res; static int exit_done;
       if (!exit_res) { exit_res = 1; for (uint32_t i = 0; i < recomp_dispatch_count; i++) if (recomp_dispatch_table[i].address == 0x007A28B4) { exit_fn = (void *)recomp_dispatch_table[i].func; break; } }
+      { static void *cl_fn; static int cl_res, cl_done;
+        if (!cl_res) { cl_res = 1; for (uint32_t i = 0; i < recomp_dispatch_count; i++) if (recomp_dispatch_table[i].address == 0x004715F0) { cl_fn = (void *)recomp_dispatch_table[i].func; break; } }
+        if (cl_fn && fn == cl_fn && !cl_done) { cl_done = 1; L("[cleanup-entry] 0x4715F0 entered on t%d", g_cur_t); dump_fring(g_cur_t, 700); } }
       if (exit_fn && fn == exit_fn && !exit_done) { exit_done = 1;
         L("[exit-entry] exit() entered on t%d; stack: %08X %08X %08X %08X %08X %08X %08X %08X", g_cur_t, MEM32(g_esp), MEM32(g_esp+4), MEM32(g_esp+8), MEM32(g_esp+12), MEM32(g_esp+16), MEM32(g_esp+20), MEM32(g_esp+24), MEM32(g_esp+28));
         L("[exit-entry] cur_func=0x%08X ebp=0x%08X [ebp]=%08X [ebp+4]=%08X", g_cur_func, g_ebp, MEM32(g_ebp), MEM32(g_ebp+4));
