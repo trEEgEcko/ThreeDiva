@@ -201,11 +201,14 @@ jobs:
           fi
           INC=$(find pcrecomp/runtime -name '*.h' -printf '-I%h\n' | sort -u | tr '\n' ' ')
           RELAX="-Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types"
-          export CC OPT INC RELAX
+          # Hook at every lifted guest function entry (see __cyg_profile_func_enter in the runtime): gives the green-thread
+          # scheduler a switch point inside pure guest spin loops that never call an import.
+          if [ "$TARGET" = "x86" ]; then INSTR="-finstrument-functions -finstrument-functions-exclude-file-list=.h,/usr/include"; else INSTR="-finstrument-functions"; fi
+          export CC OPT INC RELAX INSTR
           cat > build_one.sh <<'EOF'
           #!/bin/sh
           f="$1"; b=$(basename "$f" .c)
-          if ! $CC -c $OPT -fPIC -fno-strict-aliasing -w $RELAX -include out/protos.h -Iout/gen -Iout $INC "$f" -o "obj/$b.o" 2> "obj/$b.err"; then
+          if ! $CC -c $OPT $INSTR -fPIC -fno-strict-aliasing -w $RELAX -include out/protos.h -Iout/gen -Iout $INC "$f" -o "obj/$b.o" 2> "obj/$b.err"; then
             echo "$b" >> obj/failed.txt
           fi
           EOF
