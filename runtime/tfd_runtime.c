@@ -103,6 +103,7 @@ static void dump_fring(int t, unsigned cnt) {
     L("[fring] t%d last %u guest function entries (oldest -> newest):", t, cnt);
     for (unsigned k = cnt; k > 0; k--) {
         void *fn = g_fring[t & 15][(n - k) & 2047]; uint32_t va = 0;
+        { int dup = 0; for (unsigned b = 1; b <= 8 && b <= (cnt - k); b++) if (g_fring[t & 15][(n - k - b) & 2047] == fn) { dup = 1; break; } if (dup) continue; }   /* hide loop repeats */
         for (uint32_t i = 0; i < recomp_dispatch_count; i++) if ((void *)recomp_dispatch_table[i].func == fn) { va = recomp_dispatch_table[i].address; break; }
         L("[fring]   0x%08X", va);
     }
