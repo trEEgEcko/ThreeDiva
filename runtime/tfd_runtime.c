@@ -492,6 +492,15 @@ static void thread_icall_log(uint32_t va) {
     gthread_t *t = &g_thr[g_cur_t];
     if (va < 0x7F000000u && t->nlook < 8) { t->nlook++; L("[thread] tid %u icall #%u -> 0x%08X", t->tid, t->nlook, va); }
 }
+/* Called by gcc/clang at every lifted guest function entry (-finstrument-functions on the lifted objects only).
+ * Entry is a clean point: the caller already flushed the guest state to the g_* globals. */
+void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, void *caller) {
+    static unsigned n;
+    (void)fn; (void)caller;
+    if (!g_thr_init || (++n & 1023u)) return;
+    g_thr[g_cur_t].wake = 0; gsched();
+}
+void __attribute__((no_instrument_function)) __cyg_profile_func_exit(void *fn, void *caller) { (void)fn; (void)caller; }
 static void ghint_lookup(void) {
     static unsigned n;
     if (!g_thr_init || (++n & 255u)) return;
