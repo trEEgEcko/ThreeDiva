@@ -95,10 +95,23 @@ static void build_sorted(void) {
     for (uint32_t i = 0; i < recomp_dispatch_count; i++) g_sorted[i] = &recomp_dispatch_table[i];
     qsort(g_sorted, recomp_dispatch_count, sizeof(*g_sorted), cmp_entry);
 }
+static int g_cur_t;
+static void *g_fring[16][512]; static unsigned g_fring_n[16];
+static uint16_t g_iring[512]; static uint8_t g_iring_t[512]; static unsigned g_iring_n;
+static void dump_fring(int t, unsigned cnt) {
+    unsigned n = g_fring_n[t & 15]; if (cnt > 512) cnt = 512; if (cnt > n) cnt = n;
+    L("[fring] t%d last %u guest function entries (oldest -> newest):", t, cnt);
+    for (unsigned k = cnt; k > 0; k--) {
+        void *fn = g_fring[t & 15][(n - k) & 511]; uint32_t va = 0;
+        for (uint32_t i = 0; i < recomp_dispatch_count; i++) if ((void *)recomp_dispatch_table[i].func == fn) { va = recomp_dispatch_table[i].address; break; }
+        L("[fring]   0x%08X", va);
+    }
+}
 static void null_call(void) {
     static unsigned n;
     if (n++ >= 6) { g_esp += 4; g_eax = 0; return; }
-    L("[null-call] call to VA 0 from 0x%08X (ret addr on stack 0x%08X)", g_cur_func, MEM32(g_esp));
+    L("[null-call] call to VA 0 from 0x%08X (ret addr on stack 0x%08X) cur_t=%d", g_cur_func, MEM32(g_esp), g_cur_t);
+    if (n == 1) dump_fring(g_cur_t, 40);
     L("  eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X",
       g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi);
     for (int k = 0; k < 10; k++) L("  [esp+%02X] = %08X", k * 4, MEM32(g_esp + (uint32_t)(k * 4)));
@@ -149,7 +162,7 @@ static void imp_trampoline(void) {
     unsigned idx = g_cur_idx;
     const tfd_imp_desc *d = &tfd_imp_table[idx];
     g_ring[g_ring_n++ & 31] = idx;
-    if (g_trace_n > 0) { g_trace_n--; L("[trace] t%d %s!%s", g_cur_t, tfd_imp_table[idx].dll, tfd_imp_table[idx].name); }
+    if (g_trace_n > 0) { unsigned q = g_iring_n++ & 511; g_iring[q] = (uint16_t)idx; g_iring_t[q] = (uint8_t)g_cur_t; }
     { unsigned c = (unsigned)g_cur_t & 15u; g_timp_last[c][g_timp_n[c]++ % 6u] = (uint16_t)idx; }
     uint32_t r = 0;
     if (imp_impl[idx]) {
@@ -498,7 +511,8 @@ static void thread_icall_log(uint32_t va) {
  * Entry is a clean point: the caller already flushed the guest state to the g_* globals. */
 void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, void *caller) {
     static unsigned n;
-    (void)fn; (void)caller;
+    (void)caller;
+    g_fring[g_cur_t & 15][g_fring_n[g_cur_t & 15]++ & 511] = fn;
     if (!g_thr_init || (++n & 1023u)) return;
     g_thr[g_cur_t].wake = 0; gsched();
 }
@@ -533,7 +547,7 @@ I(RaiseException) {
         char nm[64]; unsigned i = 0; uint32_t np = (pa && nargs >= 2) ? MEM32(pa + 4) : 0;
         if (np) for (; i < 63 && *(char *)HP(np + i); i++) nm[i] = *(char *)HP(np + i);
         nm[i] = 0; L("[thread-name] tid %u '%s'", MEM32(g_fs_base + 0x24), nm);
-        if (!strcmp(nm, "AK::IOThread")) g_trace_n = 600;
+        if (!strcmp(nm, "AK::IOThread")) g_trace_n = 1;
         return 0;
     }
     L("[fatal] RaiseException code=0x%08X flags=0x%X nargs=%u from 0x%08X", code, A(1), nargs, g_cur_func); _exit(98); return 0;
@@ -544,6 +558,9 @@ I(ExitProcess)    {
     { unsigned n = 0; char b[300]; int o = snprintf(b, sizeof b, "[exit] return chain:");
       for (uint32_t a = g_esp; a < g_esp + 0x800 && n < 14 && o < 270; a += 4) { uint32_t v = MEM32(a); if (v >= 0x002D1000u && v < 0x00930000u) { o += snprintf(b + o, sizeof b - o, " %X", v); n++; } }
       L("%s", b); }
+    dump_fring(0, 200);
+    { unsigned c = g_iring_n < 300 ? g_iring_n : 300; L("[itrace] last %u imports (oldest -> newest):", c);
+      for (unsigned k = c; k > 0; k--) { unsigned q = (g_iring_n - k) & 511; L("[itrace] t%d %s!%s", g_iring_t[q], tfd_imp_table[g_iring[q]].dll, tfd_imp_table[g_iring[q]].name); } }
     _exit((int)A(0) & 0xFF); return 0;
 }
 I(TerminateProcess) { L("[exit] TerminateProcess(%u)", A(1)); _exit((int)A(1) & 0xFF); return 0; }
