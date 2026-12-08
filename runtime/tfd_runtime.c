@@ -512,7 +512,9 @@ static void thread_icall_log(uint32_t va) {
 void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, void *caller) {
     static unsigned n;
     (void)caller;
-    g_fring[g_cur_t & 15][g_fring_n[g_cur_t & 15]++ & 2047] = fn;
+    { int ft = g_cur_t & 15; unsigned fnn = g_fring_n[ft];
+      if (!(fnn >= 4 && g_fring[ft][(fnn - 2) & 2047] == fn && g_fring[ft][(fnn - 1) & 2047] == g_fring[ft][(fnn - 3) & 2047] && g_fring[ft][(fnn - 4) & 2047] == fn))   /* collapse A,B,A,B,... loops */
+          g_fring[ft][g_fring_n[ft]++ & 2047] = fn; }
     if (!g_thr_init || (++n & 1023u)) return;
     g_thr[g_cur_t].wake = 0; gsched();
 }
