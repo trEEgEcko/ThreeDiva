@@ -1393,7 +1393,9 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
       g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi);
     L("  fault guest addr = 0x%08X", (uint32_t)((uintptr_t)si->si_addr - (uintptr_t)g_arena));
     L("  stack:");
-    for (int k = 0; k < 12 && g_esp >= STACK_LO && g_esp < STACK_HI - 64; k++) L("    [esp+%02X] = %08X", k * 4, MEM32(g_esp + k * 4));
+    if (g_esp >= 0x1000u && g_esp < ARENA_SIZE - 256u) for (int k = 0; k < 24; k++) L("    [esp+%02X] = %08X", k * 4, MEM32(g_esp + k * 4));
+    if (g_esi >= 0x1000u && g_esi < ARENA_SIZE - 256u) for (int k = 0; k < 32; k += 4) L("    [esi+%02X] = %08X %08X %08X %08X", k * 4, MEM32(g_esi + k * 4), MEM32(g_esi + k * 4 + 4), MEM32(g_esi + k * 4 + 8), MEM32(g_esi + k * 4 + 12));
+    dump_fring(g_cur_t, 40);
     L("  code-looking stack words (likely return chain):");
     for (uint32_t a = g_esp, n = 0; a >= STACK_LO && a < STACK_HI - 4 && a < g_esp + 0x800 && n < 16; a += 4) {
         uint32_t v = MEM32(a);
