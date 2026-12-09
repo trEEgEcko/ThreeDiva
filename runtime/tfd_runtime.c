@@ -658,9 +658,10 @@ I(GetModuleFileNameA) {
     return (uint32_t)strlen(s);
 }
 I(GetModuleFileNameW) { gwrite_w(A(1), "C:\\TFD\\TFD.exe", A(2)); return 14; }
-I(GetProcAddress) { return 0; }
-I(LoadLibraryW)   { return 0; }
-I(LoadLibraryExW) { return 0; }
+I(GetProcAddress) { uint32_t p = A(1); if (p < 0x10000u) L("[dll] GetProcAddress(0x%X, #%u) -> 0", A(0), p); else L("[dll] GetProcAddress(0x%X, '%.60s') -> 0", A(0), (char *)HP(p)); return 0; }
+static void log_wname(const char *fn, uint32_t p) { char b[96]; unsigned n = 0; uint16_t *w = (uint16_t *)HP(p); while (n < 90 && w[n]) { b[n] = (char)(w[n] < 128 ? w[n] : '?'); n++; } b[n] = 0; L("[dll] %s('%s') -> 0", fn, b); }
+I(LoadLibraryW)   { log_wname("LoadLibraryW", A(0)); return 0; }
+I(LoadLibraryExW) { log_wname("LoadLibraryExW", A(0)); return 0; }
 I(FreeLibrary)    { return 1; }
 I(GetStartupInfoW){ gzero(A(0), 68); MEM32(A(0)) = 68; return 0; }
 I(GetEnvironmentStringsW) { return g_envw; }
