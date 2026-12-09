@@ -125,8 +125,10 @@ static void null_call(void) {
 }
 static void ghint_lookup(void);
 static void thread_icall_log(uint32_t va);
+static int g_probe_log; static unsigned g_probe_n;
 recomp_func_t recomp_lookup(uint32_t va) {
     if (va == 0) return null_call;
+    if (g_probe_log && g_cur_t == 0 && g_probe_n < 120) { g_probe_n++; L("[icall] t0 -> 0x%08X (from 0x%08X)", va, g_cur_func); }
     thread_icall_log(va);
     ghint_lookup();
     int lo = 0, hi = (int)recomp_dispatch_count - 1;
@@ -525,7 +527,7 @@ void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, 
         enum { NSTEP = sizeof(stepva) / sizeof(stepva[0]) };
         static void *stepfn[NSTEP]; static int step_res;
         if (!step_res) { step_res = 1; for (uint32_t i = 0; i < recomp_dispatch_count; i++) for (int k = 0; k < NSTEP; k++) if (recomp_dispatch_table[i].address == stepva[k]) stepfn[k] = (void *)recomp_dispatch_table[i].func; }
-        for (int k = 0; k < NSTEP; k++) if (stepfn[k] && fn == stepfn[k]) { L("[step] t%d enter 0x%08X", g_cur_t, stepva[k]); break; } }
+        for (int k = 0; k < NSTEP; k++) if (stepfn[k] && fn == stepfn[k]) { L("[step] t%d enter 0x%08X", g_cur_t, stepva[k]); if (stepva[k] == 0x86E140 && g_cur_t == 0) g_probe_log = 1; break; } }
       if (exit_fn && fn == exit_fn && !exit_done) { exit_done = 1;
         L("[exit-entry] exit() entered on t%d; stack: %08X %08X %08X %08X %08X %08X %08X %08X", g_cur_t, MEM32(g_esp), MEM32(g_esp+4), MEM32(g_esp+8), MEM32(g_esp+12), MEM32(g_esp+16), MEM32(g_esp+20), MEM32(g_esp+24), MEM32(g_esp+28));
         L("[exit-entry] cur_func=0x%08X ebp=0x%08X [ebp]=%08X [ebp+4]=%08X", g_cur_func, g_ebp, MEM32(g_ebp), MEM32(g_ebp+4));
