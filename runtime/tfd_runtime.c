@@ -108,6 +108,24 @@ static void dump_fring(int t, unsigned cnt) {
         L("[fring]   0x%08X", va);
     }
 }
+static struct { void *fn; uint32_t n; } g_hot[16][1024];
+static void hot_add(int t, void *fn) {
+    unsigned h = (unsigned)(((uintptr_t)fn >> 4) * 2654435761u);
+    for (unsigned k = 0; k < 1024; k++) { unsigned i = (h + k) & 1023u;
+        if (g_hot[t][i].fn == fn) { g_hot[t][i].n++; return; }
+        if (!g_hot[t][i].fn) { g_hot[t][i].fn = fn; g_hot[t][i].n = 1; return; } }
+}
+static void dump_hot(int t) {
+    uint64_t tot = 0; for (unsigned i = 0; i < 1024; i++) tot += g_hot[t][i].n;
+    if (tot < 2000) return;
+    L("[hot] slot %d: %llu guest calls since last dump; top functions:", t, (unsigned long long)tot);
+    for (int r = 0; r < 12; r++) { unsigned best = 0; uint32_t bn = 0;
+        for (unsigned i = 0; i < 1024; i++) if (g_hot[t][i].n > bn) { bn = g_hot[t][i].n; best = i; }
+        if (!bn) break;
+        uint32_t va = 0; for (uint32_t j = 0; j < recomp_dispatch_count; j++) if ((void *)recomp_dispatch_table[j].func == g_hot[t][best].fn) { va = recomp_dispatch_table[j].address; break; }
+        L("[hot]   0x%08X x%u", va, bn); g_hot[t][best].n = 0; }
+    memset(g_hot[t], 0, sizeof g_hot[t]);
+}
 static void null_call(void) {
     static unsigned n;
     if (n++ >= 6) { g_esp += 4; g_eax = 0; return; }
@@ -495,6 +513,7 @@ static void on_watch(int sig) {
           i == g_cur_t ? g_cur_func : g_thr[i].cur_func, g_thr[i].start, (long long)((int64_t)(g_thr[i].wake - now_ns()) / 1000000));
     L("[watch] stats: reads=%llu bytes=%llu presents=%llu draws=%llu beginscene=%llu clears=%llu",
       (unsigned long long)g_nread, (unsigned long long)g_bread, (unsigned long long)g_npresent, (unsigned long long)g_ndraw, (unsigned long long)g_nbegin, (unsigned long long)g_nclear);
+    for (int i = 0; i < 16; i++) dump_hot(i);
     for (int i = 0; i < MAXT; i++) if (g_thr[i].state == 1) {
         uint32_t sp = i == g_cur_t ? g_esp : g_thr[i].esp; char buf[256]; int n = 0, off = 0;
         if (g_thr[i].wait_kind == 1) { gobj_t *o = gobj_by_handle(g_thr[i].wait_h); off += snprintf(buf + off, sizeof buf - off, "waits h=0x%X %s%s ", g_thr[i].wait_h,
@@ -518,6 +537,7 @@ static void thread_icall_log(uint32_t va) {
 void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, void *caller) {
     static unsigned n;
     (void)caller;
+    hot_add(g_cur_t & 15, fn);
     { int ft = g_cur_t & 63; unsigned fnn = g_fring_n[ft]; int dup = 0;
       for (unsigned b = 1; b <= 8 && b <= fnn; b++) if (g_fring[ft][(fnn - b) & 2047] == fn) { dup = 1; break; }   /* skip loop repeats */
       if (!dup) g_fring[ft][g_fring_n[ft]++ & 2047] = fn; }
