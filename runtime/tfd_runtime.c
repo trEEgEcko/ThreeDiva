@@ -359,6 +359,7 @@ typedef struct {
     uint32_t tls[256];
     uint64_t wake;                     /* not runnable before this time (ns) */
     unsigned nlook;
+    uint32_t wait_hs[4]; int wait_n;
     uint32_t wait_h; int wait_kind;    /* what it is blocked on (watchdog info): 1 wait, 2 sleep */
 } gthread_t;
 static uint64_t g_nread, g_bread, g_npresent, g_ndraw, g_nbegin, g_nclear;
@@ -479,12 +480,18 @@ static int gobj_try(uint32_t h) {
     if (t) return t->state == 2;
     return 1;                           /* mutexes and unknown handles: always acquired */
 }
+static struct { uint32_t h; uint32_t n, got; int t; } g_poll[48];
+static const char *hkind(uint32_t h, char *b) { gobj_t *o = gobj_by_handle(h); if (o) { snprintf(b, 24, "%s%s", o->type == 1 ? "event" : "sem", o->type == 1 ? (o->signaled ? "(set)" : "(unset)") : (o->count > 0 ? "(>0)" : "(0)")); return b; } if (gthr_by_handle(h)) return "thread"; return "OTHER(always-acquired)"; }
+static void poll_add(uint32_t h, int got) {
+    for (int i = 0; i < 48; i++) if (g_poll[i].n && g_poll[i].h == h && g_poll[i].t == g_cur_t) { g_poll[i].n++; g_poll[i].got += got; return; }
+    for (int i = 0; i < 48; i++) if (!g_poll[i].n) { g_poll[i].h = h; g_poll[i].t = g_cur_t; g_poll[i].n = 1; g_poll[i].got = got; return; }
+}
 I(WaitSingleG) {
     uint32_t h = A(0), ms = A(1); uint64_t t0 = now_ns();
     gthr_ensure();
     for (;;) {
-        if (gobj_try(h)) { g_thr[g_cur_t].wait_kind = 0; return 0; }
-        if (ms != 0xFFFFFFFFu && now_ns() - t0 >= (uint64_t)ms * 1000000ull) { g_thr[g_cur_t].wait_kind = 0; return 258; }
+        if (gobj_try(h)) { g_thr[g_cur_t].wait_kind = 0; if (ms == 0) poll_add(h, 1); return 0; }
+        if (ms != 0xFFFFFFFFu && now_ns() - t0 >= (uint64_t)ms * 1000000ull) { g_thr[g_cur_t].wait_kind = 0; if (ms == 0) poll_add(h, 0); return 258; }
         g_thr[g_cur_t].wait_h = h; g_thr[g_cur_t].wait_kind = 1;
         gsleep_ms(1);
     }
@@ -493,15 +500,17 @@ I(WaitMultiG) {
     uint32_t n = A(0), hp = A(1), all = A(2), ms = A(3); uint64_t t0 = now_ns();
     gthr_ensure();
     if (n == 0 || n > 64) return 0xFFFFFFFFu;
+    g_thr[g_cur_t].wait_n = (int)n; for (uint32_t i = 0; i < 4 && i < n; i++) g_thr[g_cur_t].wait_hs[i] = MEM32(hp + 4 * i);
     for (;;) {
-        if (!all) { for (uint32_t i = 0; i < n; i++) if (gobj_try(MEM32(hp + 4 * i))) return i; }
+        g_thr[g_cur_t].wait_kind = 3;
+        if (!all) { for (uint32_t i = 0; i < n; i++) if (gobj_try(MEM32(hp + 4 * i))) { g_thr[g_cur_t].wait_kind = 0; return i; } }
         else {
             uint32_t i = 0;
             for (; i < n; i++) { gobj_t *o = gobj_by_handle(MEM32(hp + 4 * i)); gthread_t *t = gthr_by_handle(MEM32(hp + 4 * i));
                 if (o ? !(o->type == 1 ? o->signaled : o->count > 0) : (t ? t->state != 2 : 0)) break; }
-            if (i == n) { for (i = 0; i < n; i++) gobj_try(MEM32(hp + 4 * i)); return 0; }
+            if (i == n) { for (i = 0; i < n; i++) gobj_try(MEM32(hp + 4 * i)); g_thr[g_cur_t].wait_kind = 0; return 0; }
         }
-        if (ms != 0xFFFFFFFFu && now_ns() - t0 >= (uint64_t)ms * 1000000ull) return 258;
+        if (ms != 0xFFFFFFFFu && now_ns() - t0 >= (uint64_t)ms * 1000000ull) { g_thr[g_cur_t].wait_kind = 0; return 258; }
         gsleep_ms(1);
     }
 }
@@ -513,9 +522,11 @@ static void on_watch(int sig) {
           i == g_cur_t ? g_cur_func : g_thr[i].cur_func, g_thr[i].start, (long long)((int64_t)(g_thr[i].wake - now_ns()) / 1000000));
     L("[watch] stats: reads=%llu bytes=%llu presents=%llu draws=%llu beginscene=%llu clears=%llu",
       (unsigned long long)g_nread, (unsigned long long)g_bread, (unsigned long long)g_npresent, (unsigned long long)g_ndraw, (unsigned long long)g_nbegin, (unsigned long long)g_nclear);
+    for (int i = 0; i < 48; i++) if (g_poll[i].n) { char kb[24]; L("[poll] thr%d WaitForSingleObject(h=0x%X, 0) x%u (%u acquired) kind=%s", g_poll[i].t, g_poll[i].h, g_poll[i].n, g_poll[i].got, hkind(g_poll[i].h, kb)); g_poll[i].n = 0; }
     for (int i = 0; i < 16; i++) dump_hot(i);
     for (int i = 0; i < MAXT; i++) if (g_thr[i].state == 1) {
         uint32_t sp = i == g_cur_t ? g_esp : g_thr[i].esp; char buf[256]; int n = 0, off = 0;
+        if (g_thr[i].wait_kind == 3) { off += snprintf(buf + off, sizeof buf - off, "waitmulti n=%d:", g_thr[i].wait_n); for (int q = 0; q < 4 && q < g_thr[i].wait_n; q++) { char kb[24]; off += snprintf(buf + off, sizeof buf - off, " 0x%X=%s", g_thr[i].wait_hs[q], hkind(g_thr[i].wait_hs[q], kb)); } off += snprintf(buf + off, sizeof buf - off, " "); }
         if (g_thr[i].wait_kind == 1) { gobj_t *o = gobj_by_handle(g_thr[i].wait_h); off += snprintf(buf + off, sizeof buf - off, "waits h=0x%X %s%s ", g_thr[i].wait_h,
               o ? (o->type == 1 ? "event" : "sem") : "thread/other", o ? (o->type == 1 ? (o->signaled ? "(set)" : "(unset)") : (o->count > 0 ? "(>0)" : "(0)")) : ""); }
         off += snprintf(buf + off, sizeof buf - off, "chain:");
