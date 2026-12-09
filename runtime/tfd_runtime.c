@@ -771,7 +771,7 @@ I(OutputDebugStringW) { log_w("[dbg] ", A(0)); return 0; }
  * COM objects: [0]=vtable [4]=class [8]=backing store VA [12]=packed w|h<<16 [16]=refcount.
  * Methods are stdcall with `this` as the first stack arg: pop 4 + 4*(argc+1).
  * Locks hand out real guest memory so the game can fill textures / buffers; nothing is drawn. */
-enum { C_D3D, C_DEV, C_TEX, C_SURF, C_BUF, C_GEN };
+enum { C_D3D, C_DEV, C_TEX, C_SURF, C_BUF, C_GEN, C_SWAP };
 static const uint8_t ARGC_D3D[17] = {2,0,0,1,0,3,2,4,2,5,6,6,5,4,3,1,6};
 static const uint8_t ARGC_DEV[119] = {
     2,0,0,0,0,0,1,1,2,1, 3,3,1,2,2,0,1,4,4,2, 1,3,2,8,9,7,5,6,8,8, 4,2,2,2,5,3,6,2,2,1,
@@ -781,8 +781,9 @@ static const uint8_t ARGC_TEX[22]  = {2,0,0,1,4,3,1,1,0,0,0,1,0,0,1,0,0,2,2,4,1,
 static const uint8_t ARGC_SURF[17] = {2,0,0,1,4,3,1,1,0,0,0,2,1,3,0,1,1};
 static const uint8_t ARGC_BUF[14]  = {2,0,0,1,4,3,1,1,0,0,0,4,0,1};
 static const uint8_t ARGC_GEN[16]  = {2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const uint8_t *const D3D_ARGC[D3D_NCLASS] = { ARGC_D3D, ARGC_DEV, ARGC_TEX, ARGC_SURF, ARGC_BUF, ARGC_GEN };
-static const unsigned D3D_NM[D3D_NCLASS] = { 17, 119, 22, 17, 14, 16 };
+static const uint8_t ARGC_SWAP[10] = {2,0,0,5,1,3,1,1,1,1};   /* IDirect3DSwapChain9: Present GetFrontBufferData GetBackBuffer GetRasterStatus GetDisplayMode GetDevice GetPresentParameters */
+static const uint8_t *const D3D_ARGC[D3D_NCLASS] = { ARGC_D3D, ARGC_DEV, ARGC_TEX, ARGC_SURF, ARGC_BUF, ARGC_GEN, ARGC_SWAP };
+static const unsigned D3D_NM[D3D_NCLASS] = { 17, 119, 22, 17, 14, 16, 10 };
 static uint32_t g_d3d_vt[D3D_NCLASS], g_d3d_obj, g_d3d_dev, g_d3d_backbuf, g_d3d_seen;
 
 static uint32_t d3d_new(unsigned cls, uint32_t backing, uint32_t w, uint32_t h) {
@@ -792,7 +793,7 @@ static uint32_t d3d_new(unsigned cls, uint32_t backing, uint32_t w, uint32_t h) 
     return o;
 }
 static void d3d_init_vtables(void) {
-    for (unsigned c = 0; c <= C_GEN; c++) {
+    for (unsigned c = 0; c < D3D_NCLASS; c++) {
         uint32_t vt = galloc(4 * D3D_NMETH);
         for (unsigned m = 0; m < D3D_NM[c]; m++) MEM32(vt + 4 * m) = D3D_VA_BASE + (c * D3D_NMETH + m) * 8u;
         g_d3d_vt[c] = vt;
@@ -830,6 +831,8 @@ static void d3d_trampoline(void) {
         if (m == 1) { r = ++MEM32(th + 16); goto done; }
         if (m == 2) { r = MEM32(th + 16) ? --MEM32(th + 16) : 0; goto done; }
         if (m == 0) { MEM32(A(2)) = 0; r = 0x80004002u; goto done; }
+        if (cls == C_SWAP && m == 5) { if (!g_d3d_backbuf) g_d3d_backbuf = d3d_surface(1280, 720); MEM32(A(3)) = g_d3d_backbuf; r = 0; goto done; }   /* GetBackBuffer */
+        if (cls == C_SWAP && m == 7) { MEM32(A(1)) = 1280; MEM32(A(1) + 4) = 720; MEM32(A(1) + 8) = 60; MEM32(A(1) + 12) = 22; r = 0; goto done; }   /* GetDisplayMode */
     }
     if (cls == C_DEV) { if (m >= 81 && m <= 84) g_ndraw++; else if (m == 41) g_nbegin++; else if (m == 43) g_nclear++; }
     if (cls == C_D3D) switch (m) {
@@ -857,11 +860,11 @@ static void d3d_trampoline(void) {
         case 6:  MEM32(A(1)) = g_d3d_obj; break;                      /* GetDirect3D */
         case 7:  fill_caps(A(1)); break;                              /* GetDeviceCaps */
         case 8:  fill_mode(A(2)); break;                              /* GetDisplayMode */
-        case 14: MEM32(A(2)) = d3d_new(C_GEN, 0, 0, 0); break;        /* GetSwapChain */
+        case 14: MEM32(A(2)) = d3d_new(C_SWAP, 0, 0, 0); break;       /* GetSwapChain */
         case 15: r = 1; break;                                        /* GetNumberOfSwapChains */
         case 17: if (g_npresent++ < 3 || (g_npresent % 300) == 0) L("[d3d] Present #%llu (draws so far %llu)", (unsigned long long)g_npresent, (unsigned long long)g_ndraw); usleep(16000); break;   /* Present: pace to ~60 Hz */
         case 18: if (!g_d3d_backbuf) g_d3d_backbuf = d3d_surface(1280, 720); MEM32(A(4)) = g_d3d_backbuf; break;
-        case 13: MEM32(A(2)) = d3d_new(C_GEN, 0, 0, 0); break;        /* CreateAdditionalSwapChain */
+        case 13: MEM32(A(2)) = d3d_new(C_SWAP, 0, 0, 0); break;       /* CreateAdditionalSwapChain */
         case 23: MEM32(A(7)) = d3d_new(C_TEX, 0, A(1), A(2)); break;  /* CreateTexture */
         case 24: MEM32(A(8)) = d3d_new(C_TEX, 0, A(1), A(2)); break;  /* CreateVolumeTexture */
         case 25: MEM32(A(6)) = d3d_new(C_TEX, 0, A(1), A(1)); break;  /* CreateCubeTexture */
