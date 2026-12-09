@@ -96,14 +96,14 @@ static void build_sorted(void) {
     qsort(g_sorted, recomp_dispatch_count, sizeof(*g_sorted), cmp_entry);
 }
 static int g_cur_t;
-static void *g_fring[16][2048]; static unsigned g_fring_n[16];
+static void *g_fring[64][2048]; static unsigned g_fring_n[64];
 static uint16_t g_iring[512]; static uint8_t g_iring_t[512]; static unsigned g_iring_n;
 static void dump_fring(int t, unsigned cnt) {
-    unsigned n = g_fring_n[t & 15]; if (cnt > 2048) cnt = 2048; if (cnt > n) cnt = n;
+    unsigned n = g_fring_n[t & 63]; if (cnt > 2048) cnt = 2048; if (cnt > n) cnt = n;
     L("[fring] t%d last %u guest function entries (oldest -> newest):", t, cnt);
     for (unsigned k = cnt; k > 0; k--) {
-        void *fn = g_fring[t & 15][(n - k) & 2047]; uint32_t va = 0;
-        { int dup = 0; for (unsigned b = 1; b <= 8 && b <= (cnt - k); b++) if (g_fring[t & 15][(n - k - b) & 2047] == fn) { dup = 1; break; } if (dup) continue; }   /* hide loop repeats */
+        void *fn = g_fring[t & 63][(n - k) & 2047]; uint32_t va = 0;
+        { int dup = 0; for (unsigned b = 1; b <= 8 && b <= (cnt - k); b++) if (g_fring[t & 63][(n - k - b) & 2047] == fn) { dup = 1; break; } if (dup) continue; }   /* hide loop repeats */
         for (uint32_t i = 0; i < recomp_dispatch_count; i++) if ((void *)recomp_dispatch_table[i].func == fn) { va = recomp_dispatch_table[i].address; break; }
         L("[fring]   0x%08X", va);
     }
@@ -159,8 +159,8 @@ static unsigned g_cur_idx;
 static unsigned g_ring[32], g_ring_n;
 static int g_cur_t;
 static int g_trace_n;                       /* >0: log every import call (set after the Wwise IO thread is named) */
-static unsigned g_timp_n[16];
-static uint16_t g_timp_last[16][6];
+static unsigned g_timp_n[64];
+static uint16_t g_timp_last[64][6];
 static uint32_t g_last_error;
 static uint32_t g_tls[256], g_tls_next = 1;
 
@@ -169,7 +169,7 @@ static void imp_trampoline(void) {
     const tfd_imp_desc *d = &tfd_imp_table[idx];
     g_ring[g_ring_n++ & 31] = idx;
     if (g_trace_n > 0) { unsigned q = g_iring_n++ & 511; g_iring[q] = (uint16_t)idx; g_iring_t[q] = (uint8_t)g_cur_t; }
-    { unsigned c = (unsigned)g_cur_t & 15u; g_timp_last[c][g_timp_n[c]++ % 6u] = (uint16_t)idx; }
+    { unsigned c = (unsigned)g_cur_t & 63u; g_timp_last[c][g_timp_n[c]++ % 6u] = (uint16_t)idx; }
     uint32_t r = 0;
     if (imp_impl[idx]) {
         if (!imp_seen[idx]) { imp_seen[idx] = 1; L("[imp] %s!%s", d->dll, d->name); }
@@ -331,7 +331,7 @@ I(GetSystemTimeAsFileTime) {
  * The lifted code keeps the guest registers in globals, so threads are green threads: each one has its own
  * host stack (ucontext), guest stack, TIB and TLS slots, and the guest register/FPU/SSE globals are swapped on
  * every switch. Switches only happen at Sleep/Wait/SwitchToThread (+ a time-poll hint), never inside lifted code. */
-#define MAXT 16
+#define MAXT 48
 typedef struct {
     int state;                         /* 0 free, 1 runnable, 2 finished, 3 suspended */
     ucontext_t ctx; void *hstack;
@@ -395,7 +395,7 @@ static void gsched(void) {
 static void gsleep_ms(uint32_t ms) { gthr_ensure(); g_thr[g_cur_t].wake = now_ns() + (uint64_t)ms * 1000000ull; gsched(); }
 static void ghint(void) {
     static unsigned n;
-    if (!g_thr_init || (++n & 63u)) return;
+    if (!g_thr_init || (++n & 15u)) return;
     g_thr[g_cur_t].wake = 0; gsched();
 }
 static void gthr_entry(void) {
@@ -518,7 +518,7 @@ static void thread_icall_log(uint32_t va) {
 void __attribute__((no_instrument_function)) __cyg_profile_func_enter(void *fn, void *caller) {
     static unsigned n;
     (void)caller;
-    { int ft = g_cur_t & 15; unsigned fnn = g_fring_n[ft]; int dup = 0;
+    { int ft = g_cur_t & 63; unsigned fnn = g_fring_n[ft]; int dup = 0;
       for (unsigned b = 1; b <= 8 && b <= fnn; b++) if (g_fring[ft][(fnn - b) & 2047] == fn) { dup = 1; break; }   /* skip loop repeats */
       if (!dup) g_fring[ft][g_fring_n[ft]++ & 2047] = fn; }
     { static void *exit_fn; static int exit_res; static int exit_done;
