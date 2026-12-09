@@ -126,8 +126,11 @@ static void null_call(void) {
 static void ghint_lookup(void);
 static void thread_icall_log(uint32_t va);
 static int g_probe_log; static unsigned g_probe_n;
+/* 0x89E7F0 = CpuFeatures::Check(bool) (thiscall, 1 arg, ret 4); the lifted CPUID gives no features, so report 'supported' */
+static void cpu_check_ok(void) { L("[patch] CpuFeatures::Check(0x89E7F0) -> true"); g_eax = 1; g_esp += 8; }
 recomp_func_t recomp_lookup(uint32_t va) {
     if (va == 0) return null_call;
+    if (va == 0x0089E7F0u) return cpu_check_ok;
     if (g_probe_log && g_cur_t == 0 && g_probe_n < 120) { g_probe_n++; L("[icall] t0 -> 0x%08X (from 0x%08X)", va, g_cur_func); }
     thread_icall_log(va);
     ghint_lookup();
